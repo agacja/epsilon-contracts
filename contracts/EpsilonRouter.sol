@@ -9,6 +9,7 @@ import {Ownable} from "solady/auth/Ownable.sol";
 import {BitInvalidatorLib} from "./libraries/BitInvalidatorLib.sol";
 import {RemainingInvalidatorLib, RemainingInvalidator} from "./libraries/RemainingInvalidatorLib.sol";
 import {MakerTraitsLib, MakerTraits} from "./libraries/MakerTraitsLib.sol";
+import {OracleLib} from "./libraries/OracleLib.sol";
 import {Order} from "./OrderTypes.sol";
 
 interface IERC1271 {
@@ -92,6 +93,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     IPermit2 public immutable PERMIT2;
     address public priceVerifier;
     address public feeCollector;
+    /// @notice Ordered list of IOracleAdapter contracts used as fallback price
+    /// sources if the Redstone-backed primary verifier reverts or returns 0.
+    /// Owner-managed via setFallbackOracles. Empty = strict primary-only.
+    address[] public fallbackOracles;
 
     uint16 public protocolFeeBps = 10;
     uint16 public keeperFeeBps = 5;
@@ -111,6 +116,29 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     mapping(bytes32 => address) public orderPostHook;
     uint16 public matchingFeeBps = 5;
 
+    /// @notice Gas allotment for the optional post-execution hook call. Owner
+    /// can raise if hooks need more headroom. Default 500k (was 100k hardcoded).
+    uint256 public postHookGasLimit = 500_000;
+
+    /// @notice Bps tolerance applied to trigger-price checks for stop-loss /
+    /// take-profit / trailing-stop orders. Without it, a keeper trying to fire
+    /// a stop that's 1 wei off-trigger reverts — this band absorbs that kind
+    /// of off-by-one and lets the keeper execute within a configurable window
+    /// around the maker's trigger. Default 30 bps (0.3%).
+    uint16 public triggerToleranceBps = 30;
+
+    /// @notice Owner-configurable per-pair default slippage floor (bps). Used
+    /// ONLY when the maker's `makerTraits.maxSlippageBps()` is 0 — maker's
+    /// explicit value always wins. Keyed by a canonical pair hash that
+    /// normalizes token ordering so setting it for (WETH,USDC) also covers
+    /// (USDC,WETH). Falls through to `globalDefaultSlippageBps` when unset.
+    mapping(bytes32 => uint16) public pairDefaultSlippageBps;
+
+    /// @notice Last-resort slippage floor when neither the maker nor the
+    /// per-pair default provides one. Default 300 bps = 3%. The verifier
+    /// still has its own internal default as a final safety net.
+    uint16 public globalDefaultSlippageBps = 300;
+
 
     bytes32 private constant ORDER_TYPEHASH = keccak256("Order(uint256 salt,address maker,address receiver,address tokenIn,address tokenOut,uint256 amountIn,uint256 triggerPrice,uint256 makerTraits,address referrer,uint16 referralFeeBps)");
     uint256 private constant BPS_DENOMINATOR = 10000;
@@ -118,10 +146,12 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     uint256 private constant TRAIL_INITIALIZED_BIT = 144;
     bytes4 private constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
 
-    bytes4 private constant GET_REDSTONE_PRICE_SELECTOR = 0x36d2aa99;
-    bytes4 private constant VALIDATE_SWAP_OUTPUT_SELECTOR = 0xc5ecfbd7;
-
     event OrderRegistered(bytes32 indexed orderHash, address indexed maker);
+    event FallbackOraclesSet(uint256 count);
+    event PostHookGasLimitSet(uint256 gasLimit);
+    event TriggerToleranceSet(uint16 bps);
+    event PairDefaultSlippageSet(address indexed tokenA, address indexed tokenB, uint16 bps);
+    event GlobalDefaultSlippageSet(uint16 bps);
     event OrderFilled(
         bytes32 indexed orderHash,
         address indexed maker,
@@ -227,40 +257,16 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         return keeper != address(0) && msg.sender == keeper;
     }
 
-    // ============ REDSTONE FORWARDING ============
-
-    function _forwardRedstoneCall(bytes4 selector, address verifier) internal returns (uint256 result) {
-        assembly {
-            let originalMemPtr := mload(0x40)
-            let ptr := originalMemPtr
-            mstore(ptr, selector)
-            let calldataLen := calldatasize()
-            calldatacopy(add(ptr, 0x04), 0x04, sub(calldataLen, 0x04))
-            let success := staticcall(gas(), verifier, ptr, calldataLen, ptr, 0x20)
-            if iszero(success) { returndatacopy(0, 0, returndatasize()) revert(0, returndatasize()) }
-            result := mload(ptr)
-            mstore(0x40, originalMemPtr)
-        }
-    }
-
-    function _getRedstonePrice(address tokenIn, address tokenOut) internal returns (uint256 price) {
-        address verifier = priceVerifier;
-        if (verifier == address(0)) return 0;
-        IEpsilonPriceVerifier(verifier).setPriceContext(tokenIn, tokenOut);
-        price = _forwardRedstoneCall(GET_REDSTONE_PRICE_SELECTOR, verifier);
-        if (price > type(uint128).max) revert PriceTooHigh();
-    }
-
-    function _validateSwapOutput(
-        address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut,
-        uint256 maxSlippageOverride, bool isStopLoss, bool skipValidation
-    ) internal {
-        address verifier = priceVerifier;
-        if (verifier == address(0)) return;
-        if (skipValidation) { IEpsilonPriceVerifier(verifier).setSkipValidationContext(); }
-        else { IEpsilonPriceVerifier(verifier).setSwapValidationContext(tokenIn, tokenOut, amountIn, amountOut, maxSlippageOverride, isStopLoss); }
-        _forwardRedstoneCall(VALIDATE_SWAP_OUTPUT_SELECTOR, verifier);
-    }
+    // ============ ORACLE (see libraries/OracleLib.sol) ============
+    //
+    // Redstone forwarding + multi-source fallback live in OracleLib.
+    // Call sites use:
+    //   OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, ...)
+    //   OracleLib.validateSwapOutput(priceVerifier, ...)
+    // The library's assembly reads the caller's msg.data to splice the
+    // Redstone payload — which works because library internal functions are
+    // inlined into this contract's bytecode at compile time, preserving the
+    // call frame that holds the Redstone payload suffix.
 
     // ============ Registration ============
 
@@ -339,7 +345,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         _validateKeeper(orderHash);
         if (order.makerTraits.isExpired()) revert OrderExpired();
 
-        uint256 currentPrice = _getRedstonePrice(order.tokenIn, order.tokenOut);
+        uint256 currentPrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
         if (!_isOrderReady(order, currentPrice)) revert OrderNotReady();
 
         uint256 makingAmount = order.makerTraits.useBitInvalidator()
@@ -350,7 +356,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         amountOut = _executeSwapRoutes(order, routes, makingAmount);
 
         bool skipValidation = _shouldSkipValidation(order, orderHash);
-        _validateSwapOutput(order.tokenIn, order.tokenOut, makingAmount, amountOut, 0, order.makerTraits.isStopLoss(), skipValidation);
+        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, makingAmount, amountOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation);
 
         _finalizeFill(order, orderHash, maker, makingAmount, amountOut, currentPrice);
         emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, 0);
@@ -410,11 +416,12 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             if (lastExecutionTime > 0 && block.timestamp < lastExecutionTime + storedIntervalSeconds) revert IntervalNotPassed(); 
         }
         
-        uint256 currentPrice = _getRedstonePrice(order.tokenIn, order.tokenOut);
+        uint256 currentPrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
         
         if (order.triggerPrice > 0 && !data.triggerReached) {
-            bool triggerMet = order.makerTraits.isStopLoss() ? currentPrice <= order.triggerPrice : currentPrice >= order.triggerPrice;
-            if (!triggerMet) revert OrderNotReady();
+            // Route through _isOrderReady so DCA inherits the same triggerToleranceBps
+            // band as limit/stop orders — no duplicated strict-comparison logic.
+            if (!_isOrderReady(order, currentPrice)) revert OrderNotReady();
             if (data.shortCircuit) data.triggerReached = true;
         }
         
@@ -423,7 +430,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         amountOut = _executeSwapRoutes(order, params.routes, makingAmount);
 
         bool skipValidation = _shouldSkipValidation(order, orderHash);
-        _validateSwapOutput(order.tokenIn, order.tokenOut, makingAmount, amountOut, 0, order.makerTraits.isStopLoss(), skipValidation);
+        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, makingAmount, amountOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation);
 
         // Safe: executionsCompleted < storedTotalExecutions checked above, timestamp fits in uint128
         unchecked {
@@ -473,7 +480,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         
         if (order.makerTraits.isExpired()) revert OrderExpired();
         
-        uint256 currentPrice = _getRedstonePrice(order.tokenIn, order.tokenOut);
+        uint256 currentPrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
         
         uint128 highWaterMark = uint128(slot1);
         uint16 storedTrailPercent;
@@ -486,7 +493,12 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             // multiplication fits in uint256, division is safe
             triggerPrice = (uint256(highWaterMark) * (BPS_DENOMINATOR - storedTrailPercent)) / BPS_DENOMINATOR;
         }
-        if (currentPrice > triggerPrice) revert OrderNotReady();
+        // Apply the same triggerToleranceBps band used for limit / stop-loss.
+        // Trailing stop fires when the live price falls AT OR BELOW the trigger;
+        // the tolerance widens the acceptable range on the upper side so a
+        // keeper that's 1 wei above doesn't get blocked.
+        uint256 trailBand = (triggerPrice * triggerToleranceBps) / BPS_DENOMINATOR;
+        if (currentPrice > triggerPrice + trailBand) revert OrderNotReady();
         
         uint256 makingAmount = order.amountIn;
         if (makingAmount == 0) revert SwapWithZeroAmount();
@@ -494,7 +506,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         amountOut = _executeSwapRoutes(order, params.routes, makingAmount);
 
         bool skipValidation = _shouldSkipValidation(order, orderHash);
-        _validateSwapOutput(order.tokenIn, order.tokenOut, makingAmount, amountOut, 0, true, skipValidation);
+        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, makingAmount, amountOut, _effectiveSlippage(order), true, skipValidation);
 
         _finalizeFill(order, orderHash, maker, makingAmount, amountOut, currentPrice);
         delete orderData[orderHash];
@@ -531,7 +543,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint16 tp; bool init; uint128 hwm;
         unchecked { tp = uint16((data.slot1 >> TRAIL_PERCENT_OFFSET) & 0xFFFF); init = (data.slot1 & (uint256(1) << TRAIL_INITIALIZED_BIT)) != 0; hwm = uint128(data.slot1); }
         if (tp == 0) revert NotTrailingStop();
-        uint256 currentPrice = _getRedstonePrice(order.tokenIn, order.tokenOut);
+        uint256 currentPrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
         if (!init || currentPrice > hwm) {
             unchecked { data.slot1 = currentPrice | (uint256(tp) << TRAIL_PERCENT_OFFSET) | (uint256(1) << TRAIL_INITIALIZED_BIT); }
             emit TrailingStopUpdated(orderHash, currentPrice);
@@ -573,11 +585,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         }
         if (amountOut == 0) revert InvalidAmount();
 
-        // Enforce minimum output based on maker's slippage tolerance
-        // Even for trusted execution
+        // Enforce minimum output based on the effective slippage floor
+        // (maker → per-pair → global fallback). Even for trusted execution.
         if (order.triggerPrice > 0) {
-            uint256 maxSlippage = order.makerTraits.maxSlippageBps();
-            if (maxSlippage == 0) maxSlippage = 500; // Default 5% if not set
+            uint256 maxSlippage = _effectiveSlippage(order);
             // Calculate minimum acceptable output: amountIn * triggerPrice * (1 - slippage)
             // triggerPrice uses same scaling as oracle: tokenOut per tokenIn scaled by 10^decimalsIn
             uint256 expectedOut = (amountToSwap * order.triggerPrice) / (10 ** IERC20Metadata(order.tokenIn).decimals());
@@ -586,7 +597,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         }
 
         // Trusted keepers skip oracle validation but minimum output is still enforced above
-        _validateSwapOutput(order.tokenIn, order.tokenOut, amountToSwap, amountOut, 0, order.makerTraits.isStopLoss(), true);
+        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, amountToSwap, amountOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), true);
 
         _finalizeFill(order, orderHash, maker, makingAmount, amountOut, 0);
         emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, 0);
@@ -679,7 +690,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 remaining = _checkRemainingMakingAmount(order, orderHash);
         if (fillAmount > remaining) revert MatchAmountTooLarge();
 
-        oraclePrice = _getRedstonePrice(order.tokenIn, order.tokenOut);
+        oraclePrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
         if (oraclePrice == 0) revert OrderNotReady();
         if (order.triggerPrice != 0 && !_isOrderReady(order, oraclePrice)) revert OrderNotReady();
 
@@ -706,7 +717,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 remaining = _checkRemainingMakingAmount(order, orderHash);
         if (totalFill > remaining) revert MatchAmountTooLarge();
 
-        oraclePrice = _getRedstonePrice(order.tokenIn, order.tokenOut);
+        oraclePrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
         if (oraclePrice == 0) revert OrderNotReady();
         if (order.triggerPrice != 0 && !_isOrderReady(order, oraclePrice)) revert OrderNotReady();
 
@@ -717,7 +728,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (overflowAmount > 0) {
             overflowOut = _executeSwapRoutes(order, overflowRoutes, overflowAmount);
             bool skipValidation = _shouldSkipValidation(order, orderHash);
-            _validateSwapOutput(order.tokenIn, order.tokenOut, overflowAmount, overflowOut, 0, order.makerTraits.isStopLoss(), skipValidation);
+            OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, overflowAmount, overflowOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation);
             _finalizeFill(order, orderHash, order.maker, overflowAmount, overflowOut, oraclePrice);
             emit OrderFilled(orderHash, order.maker, keeperRecipient, overflowAmount, overflowOut, 0);
         }
@@ -815,9 +826,40 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         else _remainingInvalidator[maker][orderHash] = RemainingInvalidatorLib.remains(remainingMakingAmount, makingAmount);
     }
 
-    function _isOrderReady(Order calldata order, uint256 currentPrice) internal pure returns (bool) {
+    /// @dev Canonical pair key that normalizes token ordering so (A,B) and
+    ///      (B,A) map to the same slot. Keeps setPairDefaultSlippage symmetric.
+    function _pairKey(address tokenA, address tokenB) internal pure returns (bytes32) {
+        (address lo, address hi) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
+        return keccak256(abi.encodePacked(lo, hi));
+    }
+
+    /// @dev Resolves the effective slippage floor for an order using the
+    ///      3-tier fallback: (1) maker's explicit `makerTraits.maxSlippageBps()`,
+    ///      (2) owner-configured per-pair default, (3) global default.
+    ///      MakerTraitsLib is still the source of the explicit value — this
+    ///      helper only adds fallback tiers when the maker left it 0.
+    function _effectiveSlippage(Order calldata order) internal view returns (uint256) {
+        uint256 makerBps = order.makerTraits.maxSlippageBps();
+        if (makerBps != 0) return makerBps;
+        uint16 pairBps = pairDefaultSlippageBps[_pairKey(order.tokenIn, order.tokenOut)];
+        if (pairBps != 0) return pairBps;
+        return globalDefaultSlippageBps;
+    }
+
+    function _isOrderReady(Order calldata order, uint256 currentPrice) internal view returns (bool) {
         if (order.triggerPrice == 0) return true;
-        return order.makerTraits.isStopLoss() ? currentPrice <= order.triggerPrice : currentPrice >= order.triggerPrice;
+        // Apply triggerToleranceBps so a 1-wei miss doesn't block execution.
+        // Tolerance widens the trigger in the keeper-too-late direction:
+        //   stop-loss: fires when price falls to trigger — tolerance lets it
+        //              fire even if price is slightly above trigger (upper band)
+        //   take-profit: fires when price rises to trigger — tolerance lets it
+        //                fire even if price is slightly below trigger (lower band)
+        uint256 band = (order.triggerPrice * triggerToleranceBps) / BPS_DENOMINATOR;
+        if (order.makerTraits.isStopLoss()) {
+            return currentPrice <= order.triggerPrice + band;
+        } else {
+            return currentPrice + band >= order.triggerPrice;
+        }
     }
 
     function _calculateDcaAmount(OrderData storage data, uint128 executionsCompleted, uint128 totalExecutions) internal view returns (uint256) {
@@ -968,7 +1010,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     function _tryPostHook(bytes32 orderHash, address maker, address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, uint256 surplusCaptured) internal {
         address hook = orderPostHook[orderHash];
         if (hook == address(0)) return;
-        try IPostExecutionHook(hook).postExecutionHook{gas: 100_000}(orderHash, maker, tokenIn, tokenOut, amountIn, amountOut, surplusCaptured) {
+        try IPostExecutionHook(hook).postExecutionHook{gas: postHookGasLimit}(orderHash, maker, tokenIn, tokenOut, amountIn, amountOut, surplusCaptured) {
             emit PostHookExecuted(orderHash, hook, true);
         } catch {
             emit PostHookExecuted(orderHash, hook, false);
@@ -997,6 +1039,56 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     function pause() external onlyOwner { _paused = true; emit Paused(msg.sender); }
     function unpause() external onlyOwner { _paused = false; emit Unpaused(msg.sender); }
     function setPriceVerifier(address _priceVerifier) external onlyOwner { if (_priceVerifier == address(0)) revert ZeroAddress(); priceVerifier = _priceVerifier; emit PriceVerifierSet(_priceVerifier); }
+
+    /// @notice Replaces the ordered list of fallback IOracleAdapter contracts.
+    /// Passing an empty array disables fallback behavior entirely (strict
+    /// primary-only). Each adapter must implement IOracleAdapter.getPrice.
+    function setFallbackOracles(address[] calldata adapters) external onlyOwner {
+        delete fallbackOracles;
+        uint256 n = adapters.length;
+        for (uint256 i; i < n;) {
+            if (adapters[i] == address(0)) revert ZeroAddress();
+            fallbackOracles.push(adapters[i]);
+            unchecked { ++i; }
+        }
+        emit FallbackOraclesSet(n);
+    }
+
+    /// @notice Owner-settable gas limit forwarded to the optional post-hook.
+    /// Upper-bounded at 5M so a malicious hook can't burn the whole block.
+    function setPostHookGasLimit(uint256 gasLimit) external onlyOwner {
+        if (gasLimit < 50_000 || gasLimit > 5_000_000) revert InvalidParams();
+        postHookGasLimit = gasLimit;
+        emit PostHookGasLimitSet(gasLimit);
+    }
+
+    /// @notice Owner-settable trigger-price tolerance (bps). Absorbs keeper
+    /// off-by-one/race errors on stop/trailing orders. Capped at 1000 bps
+    /// (10%) to prevent accidentally disabling the trigger entirely.
+    function setTriggerToleranceBps(uint16 bps) external onlyOwner {
+        if (bps > 1000) revert InvalidParams();
+        triggerToleranceBps = bps;
+        emit TriggerToleranceSet(bps);
+    }
+
+    /// @notice Set a per-pair default slippage floor that applies when the
+    /// maker's explicit `maxSlippageBps` is 0. Direction-insensitive: the
+    /// same value covers both (tokenA,tokenB) and (tokenB,tokenA).
+    function setPairDefaultSlippageBps(address tokenA, address tokenB, uint16 bps) external onlyOwner {
+        if (tokenA == address(0) || tokenB == address(0)) revert ZeroAddress();
+        if (bps > 1000) revert InvalidParams();
+        pairDefaultSlippageBps[_pairKey(tokenA, tokenB)] = bps;
+        emit PairDefaultSlippageSet(tokenA, tokenB, bps);
+    }
+
+    /// @notice Set the global default slippage floor used when neither the
+    /// maker nor the per-pair override is set. Capped at 10% so a misconfig
+    /// can't silently kill the slippage gate.
+    function setGlobalDefaultSlippageBps(uint16 bps) external onlyOwner {
+        if (bps > 1000) revert InvalidParams();
+        globalDefaultSlippageBps = bps;
+        emit GlobalDefaultSlippageSet(bps);
+    }
     function setAllowedTarget(address target, bool allowed) external onlyOwner { allowedTargets[target] = allowed; }
     function setGlobalKeeper(address keeper, bool status) external onlyOwner { globalKeepers[keeper] = status; }
     function setTrustedKeeper(address keeper, bool status) external onlyOwner { trustedKeepers[keeper] = status; }
