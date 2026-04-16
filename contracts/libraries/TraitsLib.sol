@@ -25,8 +25,8 @@ pragma solidity =0.8.24;
 
 type MakerTraits is uint256;
 
-library MakerTraitsLib {
-    using MakerTraitsLib for MakerTraits;
+library TraitsLib {
+    using TraitsLib for MakerTraits;
 
     error InvalidTraitsCombination();
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
-import {MakerTraits} from "./libraries/MakerTraitsLib.sol";
+import {MakerTraits} from "./libraries/TraitsLib.sol";
 
 struct Order {
     uint256 salt;

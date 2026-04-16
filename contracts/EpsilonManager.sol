@@ -69,7 +69,6 @@ contract EpsilonManager is Ownable {
         router.setPairDefaultSlippageBps(tokenA, tokenB, bps);
     }
 
-    /// @notice Batch per-pair slippage defaults in a single tx.
     function setPairDefaultSlippageBpsBatch(
         address[] calldata tokensA,
         address[] calldata tokensB,
@@ -89,8 +88,6 @@ contract EpsilonManager is Ownable {
         router.setAllowedTarget(target, allowed);
     }
 
-    /// @notice Batch-toggle allowed DEX targets. Useful when onboarding a
-    /// new aggregator / rotating compromised ones.
     function setAllowedTargetBatch(address[] calldata targets, bool[] calldata allowed) external onlyOwner {
         uint256 n = targets.length;
         if (allowed.length != n) revert LengthMismatch();
@@ -164,9 +161,6 @@ contract EpsilonManager is Ownable {
     function setMatchingFee(uint16 matchingFeeBps) external onlyOwner {
         router.setMatchingFee(matchingFeeBps);
     }
-
-    // ============ Emergency ============
-
 
     function emergencyWithdraw(address token, address to, uint256 amount) external onlyOwner {
         router.emergencyWithdraw(token, to, amount);

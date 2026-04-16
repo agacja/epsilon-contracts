@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
-import {MakerTraitsLib, MakerTraits} from "./libraries/MakerTraitsLib.sol";
+import {TraitsLib, MakerTraits} from "./libraries/TraitsLib.sol";
 import {Order} from "./OrderTypes.sol";
 import {ProxyConnector} from "redstone-core/ProxyConnector.sol";
 
@@ -47,7 +47,7 @@ interface IEpsilonRouter {
 ///      The router still owns invalidation, signature verification, oracle readiness,
 ///      and fee distribution — this contract only orchestrates pairing/ring logic.
 contract EpsilonMatcher is ProxyConnector {
-    using MakerTraitsLib for MakerTraits;
+    using TraitsLib for MakerTraits;
 
     IEpsilonRouter public immutable ROUTER;
 
