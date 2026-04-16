@@ -44,6 +44,45 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     using RemainingInvalidatorLib for RemainingInvalidator;
     using MakerTraitsLib for MakerTraits;
 
+    // ============ Errors ============
+
+    error BadSignature();
+    error OrderExpired();
+    error OrderNotReady();
+    error InvalidKeeper();
+    error InvalidAmount();
+    error InvalidParams();
+    error NotInitialized();
+    error LengthMismatch();
+    error NotDcaOrder();
+    error NotTrailingOrder();
+    error InvalidTrailPercent();
+    error DcaCompleted();
+    error IntervalNotPassed();
+    error NotTrailingStop();
+    error PriceTooHigh();
+    error TargetNotAllowed();
+    error SwapFailed();
+    error FeeTooHigh();
+    error InvalidatedOrder();
+    error ReferralFeeTooHigh();
+    error ReentrancyDetected();
+    error ZeroAddress();
+    error ExecutionTooSmall();
+    error DcaAmountMismatch();
+    error SwapWithZeroAmount();
+    error SameToken();
+    error ContractPaused();
+    error AlreadyRegistered();
+    error NotDesignatedKeeper();
+    error TrustedExecutionNotAllowed();
+    error InsufficientOutput();
+    error SurplusSplitTooHigh();
+    error MatchAmountTooLarge();
+    error NotAuthorizedMatcher();
+    error NotOwnerOrManager();
+    error EmptyRoutes();
+
     /// @notice  split one amountToSwap across N DEX targets in parallel.
     /// @dev sum(amounts) MUST equal the caller's fee-adjusted amountToSwap. Each target is
     ///      whitelisted independently. All outputs go to tokenOut and are summed via balance delta.
@@ -93,6 +132,9 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     IPermit2 public immutable PERMIT2;
     address public priceVerifier;
     address public feeCollector;
+    /// @notice Secondary admin authorized to call config setters. Owner-settable.
+    /// Emergency withdraw + setManager itself stay owner-only.
+    address public manager;
     /// @notice Ordered list of IOracleAdapter contracts used as fallback price
     /// sources if the Redstone-backed primary verifier reverts or returns 0.
     /// Owner-managed via setFallbackOracles. Empty = strict primary-only.
@@ -174,42 +216,14 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     event PostHookSet(bytes32 indexed orderHash, address indexed hookAddress);
     event GlobalSurplusToggled(bool enabled);
     event MatcherAuthorized(address indexed matcher, bool allowed);
+    event ManagerSet(address indexed manager);
 
-    error BadSignature();
-    error OrderExpired();
-    error OrderNotReady();
-    error InvalidKeeper();
-    error InvalidAmount();
-    error InvalidParams();
-    error NotInitialized();
-    error LengthMismatch();
-    error NotDcaOrder();
-    error NotTrailingOrder();
-    error InvalidTrailPercent();
-    error DcaCompleted();
-    error IntervalNotPassed();
-    error NotTrailingStop();
-    error PriceTooHigh();
-    error TargetNotAllowed();
-    error SwapFailed();
-    error FeeTooHigh();
-    error InvalidatedOrder();
-    error ReferralFeeTooHigh();
-    error ReentrancyDetected();
-    error ZeroAddress();
-    error ExecutionTooSmall();
-    error DcaAmountMismatch();
-    error SwapWithZeroAmount();
-    error SameToken();
-    error ContractPaused();
-    error AlreadyRegistered();
-    error NotDesignatedKeeper();
-    error TrustedExecutionNotAllowed();
-    error InsufficientOutput();
-    error SurplusSplitTooHigh();
-    error MatchAmountTooLarge();
-    error NotAuthorizedMatcher();
-    error EmptyRoutes();
+    /// @dev Allows owner or the designated manager contract. Emergency
+    /// withdraw and manager rotation stay strictly owner-only.
+    modifier onlyOwnerOrManager() {
+        if (msg.sender != owner() && msg.sender != manager) revert NotOwnerOrManager();
+        _;
+    }
     error RouteAmountMismatch();
 
 
@@ -450,13 +464,18 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         bytes32 orderHash = hashOrder(order);
         address maker = order.maker;
         OrderData storage data = orderData[orderHash];
-        
+
+        // Cache the designated keeper locally. In the fresh-registration branch
+        // we already have it on the stack (params.designatedKeeper), so we skip
+        // the SLOAD entirely. In the existing-order branch we pay exactly one
+        // warm SLOAD and reuse it for the msg.sender check below.
+        address keeper;
         if (!data.exists) {
             _verifySignature(maker, orderHash, signature);
             if (!order.makerTraits.isTrailing()) revert NotTrailingOrder();
             if (params.trailPercent == 0 || params.trailPercent > 10000) revert InvalidTrailPercent();
             if (params.designatedKeeper == address(0)) revert ZeroAddress();
-            
+
             // Safe: uint16 shifted by 128 cannot overflow
             unchecked {
                 data.slot1 = uint256(params.trailPercent) << TRAIL_PERCENT_OFFSET;
@@ -464,19 +483,23 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             data.exists = true;
             _orderCreator[orderHash] = maker;
             designatedKeeper[orderHash] = params.designatedKeeper;
+            keeper = params.designatedKeeper;
+        } else {
+            keeper = designatedKeeper[orderHash];
         }
 
         uint256 slot1 = data.slot1;
-        
+
         // Safe: bit check operation
         unchecked {
             if ((slot1 & (uint256(1) << TRAIL_INITIALIZED_BIT)) == 0) revert NotInitialized();
         }
-        
+
         _checkReentrancy(order, orderHash, maker);
-        // Trailing stop must use designated keeper
-        address keeper = designatedKeeper[orderHash];
-        if (keeper == address(0) || msg.sender != keeper) revert NotDesignatedKeeper();
+        // Trailing stop must use designated keeper. keeper is guaranteed
+        // non-zero — the register branch reverts on ZeroAddress, and an
+        // existing order cannot have been registered with address(0).
+        if (msg.sender != keeper) revert NotDesignatedKeeper();
         
         if (order.makerTraits.isExpired()) revert OrderExpired();
         
@@ -506,7 +529,8 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         amountOut = _executeSwapRoutes(order, params.routes, makingAmount);
 
         bool skipValidation = _shouldSkipValidation(order, orderHash);
-        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, makingAmount, amountOut, _effectiveSlippage(order), true, skipValidation);
+        uint256 maxSlippage = _effectiveSlippage(order);
+        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, makingAmount, amountOut, maxSlippage, true, skipValidation);
 
         _finalizeFill(order, orderHash, maker, makingAmount, amountOut, currentPrice);
         delete orderData[orderHash];
@@ -585,10 +609,14 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         }
         if (amountOut == 0) revert InvalidAmount();
 
+        // Resolve the effective slippage floor once: walks maker traits →
+        // per-pair default → global default. Reused by the min-output check
+        // below and the validateSwapOutput call, avoiding a second SLOAD walk.
+        uint256 maxSlippage = _effectiveSlippage(order);
+
         // Enforce minimum output based on the effective slippage floor
         // (maker → per-pair → global fallback). Even for trusted execution.
         if (order.triggerPrice > 0) {
-            uint256 maxSlippage = _effectiveSlippage(order);
             // Calculate minimum acceptable output: amountIn * triggerPrice * (1 - slippage)
             // triggerPrice uses same scaling as oracle: tokenOut per tokenIn scaled by 10^decimalsIn
             uint256 expectedOut = (amountToSwap * order.triggerPrice) / (10 ** IERC20Metadata(order.tokenIn).decimals());
@@ -597,7 +625,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         }
 
         // Trusted keepers skip oracle validation but minimum output is still enforced above
-        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, amountToSwap, amountOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), true);
+        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, amountToSwap, amountOut, maxSlippage, order.makerTraits.isStopLoss(), true);
 
         _finalizeFill(order, orderHash, maker, makingAmount, amountOut, 0);
         emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, 0);
@@ -1036,14 +1064,21 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
     // ============ Admin ============
 
-    function pause() external onlyOwner { _paused = true; emit Paused(msg.sender); }
-    function unpause() external onlyOwner { _paused = false; emit Unpaused(msg.sender); }
-    function setPriceVerifier(address _priceVerifier) external onlyOwner { if (_priceVerifier == address(0)) revert ZeroAddress(); priceVerifier = _priceVerifier; emit PriceVerifierSet(_priceVerifier); }
+    function pause() external onlyOwnerOrManager { _paused = true; emit Paused(msg.sender); }
+    function unpause() external onlyOwnerOrManager { _paused = false; emit Unpaused(msg.sender); }
+    function setPriceVerifier(address _priceVerifier) external onlyOwnerOrManager { if (_priceVerifier == address(0)) revert ZeroAddress(); priceVerifier = _priceVerifier; emit PriceVerifierSet(_priceVerifier); }
+
+    /// @notice Owner-only: rotate the manager contract. Passing address(0)
+    /// revokes manager access entirely.
+    function setManager(address _manager) external onlyOwner {
+        manager = _manager;
+        emit ManagerSet(_manager);
+    }
 
     /// @notice Replaces the ordered list of fallback IOracleAdapter contracts.
     /// Passing an empty array disables fallback behavior entirely (strict
     /// primary-only). Each adapter must implement IOracleAdapter.getPrice.
-    function setFallbackOracles(address[] calldata adapters) external onlyOwner {
+    function setFallbackOracles(address[] calldata adapters) external onlyOwnerOrManager {
         delete fallbackOracles;
         uint256 n = adapters.length;
         for (uint256 i; i < n;) {
@@ -1056,7 +1091,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
     /// @notice Owner-settable gas limit forwarded to the optional post-hook.
     /// Upper-bounded at 5M so a malicious hook can't burn the whole block.
-    function setPostHookGasLimit(uint256 gasLimit) external onlyOwner {
+    function setPostHookGasLimit(uint256 gasLimit) external onlyOwnerOrManager {
         if (gasLimit < 50_000 || gasLimit > 5_000_000) revert InvalidParams();
         postHookGasLimit = gasLimit;
         emit PostHookGasLimitSet(gasLimit);
@@ -1065,7 +1100,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     /// @notice Owner-settable trigger-price tolerance (bps). Absorbs keeper
     /// off-by-one/race errors on stop/trailing orders. Capped at 1000 bps
     /// (10%) to prevent accidentally disabling the trigger entirely.
-    function setTriggerToleranceBps(uint16 bps) external onlyOwner {
+    function setTriggerToleranceBps(uint16 bps) external onlyOwnerOrManager {
         if (bps > 1000) revert InvalidParams();
         triggerToleranceBps = bps;
         emit TriggerToleranceSet(bps);
@@ -1074,7 +1109,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     /// @notice Set a per-pair default slippage floor that applies when the
     /// maker's explicit `maxSlippageBps` is 0. Direction-insensitive: the
     /// same value covers both (tokenA,tokenB) and (tokenB,tokenA).
-    function setPairDefaultSlippageBps(address tokenA, address tokenB, uint16 bps) external onlyOwner {
+    function setPairDefaultSlippageBps(address tokenA, address tokenB, uint16 bps) external onlyOwnerOrManager {
         if (tokenA == address(0) || tokenB == address(0)) revert ZeroAddress();
         if (bps > 1000) revert InvalidParams();
         pairDefaultSlippageBps[_pairKey(tokenA, tokenB)] = bps;
@@ -1084,22 +1119,22 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     /// @notice Set the global default slippage floor used when neither the
     /// maker nor the per-pair override is set. Capped at 10% so a misconfig
     /// can't silently kill the slippage gate.
-    function setGlobalDefaultSlippageBps(uint16 bps) external onlyOwner {
+    function setGlobalDefaultSlippageBps(uint16 bps) external onlyOwnerOrManager {
         if (bps > 1000) revert InvalidParams();
         globalDefaultSlippageBps = bps;
         emit GlobalDefaultSlippageSet(bps);
     }
-    function setAllowedTarget(address target, bool allowed) external onlyOwner { allowedTargets[target] = allowed; }
-    function setGlobalKeeper(address keeper, bool status) external onlyOwner { globalKeepers[keeper] = status; }
-    function setTrustedKeeper(address keeper, bool status) external onlyOwner { trustedKeepers[keeper] = status; }
-    function setAuthorizedMatcher(address matcher, bool allowed) external onlyOwner { authorizedMatchers[matcher] = allowed; emit MatcherAuthorized(matcher, allowed); }
-    function setProtocolFee(uint16 feeBps, uint16 _keeperFeeBps, address collector) external onlyOwner { if (feeBps > 1000 || _keeperFeeBps > 1000) revert FeeTooHigh(); protocolFeeBps = feeBps; keeperFeeBps = _keeperFeeBps; feeCollector = collector; }
-    function setMaxReferralFee(uint16 feeBps) external onlyOwner { if (feeBps > 1000) revert FeeTooHigh(); maxReferralFeeBps = feeBps; }
-    function setMinExecutionValue(uint256 value) external onlyOwner { minExecutionValue = value; }
-    function setSurplusSplit(uint16 _orderSplitBps, uint16 _directSwapSplitBps) external onlyOwner { if (_orderSplitBps > BPS_DENOMINATOR || _directSwapSplitBps > BPS_DENOMINATOR) revert SurplusSplitTooHigh(); surplusSplitBps = _orderSplitBps; directSwapSurplusSplitBps = _directSwapSplitBps; }
-    function setGlobalSurplusEnabled(bool _enabled) external onlyOwner { globalSurplusEnabled = _enabled; emit GlobalSurplusToggled(_enabled); }
-    function setMatchingFee(uint16 _matchingFeeBps) external onlyOwner { if (_matchingFeeBps > 100) revert FeeTooHigh(); matchingFeeBps = _matchingFeeBps; }
-    function emergencyWithdraw(address token, address to, uint256 amount) external onlyOwner { if (to == address(0)) revert ZeroAddress(); token.safeTransfer(to, amount); emit EmergencyWithdrawal(token, to, amount); }
+    function setAllowedTarget(address target, bool allowed) external onlyOwnerOrManager { allowedTargets[target] = allowed; }
+    function setGlobalKeeper(address keeper, bool status) external onlyOwnerOrManager { globalKeepers[keeper] = status; }
+    function setTrustedKeeper(address keeper, bool status) external onlyOwnerOrManager { trustedKeepers[keeper] = status; }
+    function setAuthorizedMatcher(address matcher, bool allowed) external onlyOwnerOrManager { authorizedMatchers[matcher] = allowed; emit MatcherAuthorized(matcher, allowed); }
+    function setProtocolFee(uint16 feeBps, uint16 _keeperFeeBps, address collector) external onlyOwnerOrManager { if (feeBps > 1000 || _keeperFeeBps > 1000) revert FeeTooHigh(); protocolFeeBps = feeBps; keeperFeeBps = _keeperFeeBps; feeCollector = collector; }
+    function setMaxReferralFee(uint16 feeBps) external onlyOwnerOrManager { if (feeBps > 1000) revert FeeTooHigh(); maxReferralFeeBps = feeBps; }
+    function setMinExecutionValue(uint256 value) external onlyOwnerOrManager { minExecutionValue = value; }
+    function setSurplusSplit(uint16 _orderSplitBps, uint16 _directSwapSplitBps) external onlyOwnerOrManager { if (_orderSplitBps > BPS_DENOMINATOR || _directSwapSplitBps > BPS_DENOMINATOR) revert SurplusSplitTooHigh(); surplusSplitBps = _orderSplitBps; directSwapSurplusSplitBps = _directSwapSplitBps; }
+    function setGlobalSurplusEnabled(bool _enabled) external onlyOwnerOrManager { globalSurplusEnabled = _enabled; emit GlobalSurplusToggled(_enabled); }
+    function setMatchingFee(uint16 _matchingFeeBps) external onlyOwnerOrManager { if (_matchingFeeBps > 100) revert FeeTooHigh(); matchingFeeBps = _matchingFeeBps; }
+    function emergencyWithdraw(address token, address to, uint256 amount) external onlyOwnerOrManager { if (to == address(0)) revert ZeroAddress(); token.safeTransfer(to, amount); emit EmergencyWithdrawal(token, to, amount); }
 
     // ============ View ============
 
