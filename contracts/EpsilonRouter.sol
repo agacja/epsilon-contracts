@@ -536,57 +536,73 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, 0);
     }
 
+
     function swap(
-        address tokenIn,
-        address tokenOut,
-        uint256 amountIn,
-        uint256 minAmountOut,
-        SwapRoutes calldata routes
-    ) external nonReentrant whenNotPaused returns (uint256 amountOut) {
-        if (amountIn == 0) revert SwapWithZeroAmount();
-        uint256 n = routes.targets.length;
-        if (n == 0) revert EmptyRoutes();
-        if (n != routes.callDatas.length || n != routes.amounts.length) revert LengthMismatch();
+    address tokenIn,
+    address tokenOut,
+    uint256 amountIn,
+    uint256 minAmountOut,
+    SwapRoutes calldata routes,
+    IPermit2.PermitTransferFrom calldata permit,
+    bytes calldata signature
+) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+    if (amountIn == 0) revert SwapWithZeroAmount();
+    uint256 n = routes.targets.length;
+    if (n == 0) revert EmptyRoutes();
+    if (n != routes.callDatas.length || n != routes.amounts.length) revert LengthMismatch();
 
-        uint256 fee; uint256 amountToSwap;
-        unchecked { fee = (amountIn * protocolFeeBps) / BPS_DENOMINATOR; amountToSwap = amountIn - fee; }
-        uint256 sum;
-        for (uint256 i; i < n;) {
-            if (!allowedTargets[routes.targets[i]]) revert TargetNotAllowed();
-            sum += routes.amounts[i];
-            unchecked { ++i; }
-        }
-        if (sum != amountToSwap) revert RouteAmountMismatch();
-        tokenIn.safeTransferFrom(msg.sender, address(this), amountIn);
-        if (fee > 0) tokenIn.safeTransfer(feeCollector, fee);
-
-        uint256 balBefore = tokenOut.balanceOf(address(this));
-        for (uint256 i; i < n;) {
-            address target = routes.targets[i];
-            tokenIn.safeApprove(target, routes.amounts[i]);
-            (bool ok,) = target.call(routes.callDatas[i]);
-            if (!ok) revert SwapFailed();
-            tokenIn.safeApprove(target, 0);
-            unchecked { ++i; }
-        }
-
-        unchecked { amountOut = tokenOut.balanceOf(address(this)) - balBefore; }
-        if (amountOut < minAmountOut) revert InsufficientOutput();
-
-        if (directSwapSurplusSplitBps > 0 && amountOut > minAmountOut) {
-            uint256 surplus; uint256 protocolShare;
-            unchecked {
-                surplus = amountOut - minAmountOut;
-                protocolShare = (surplus * directSwapSurplusSplitBps) / BPS_DENOMINATOR;
-                amountOut = amountOut - protocolShare;
-            }
-            if (protocolShare > 0) tokenOut.safeTransfer(feeCollector, protocolShare);
-            emit SurplusCaptured(bytes32(0), tokenOut, surplus, protocolShare, surplus - protocolShare);
-        }
-
-        tokenOut.safeTransfer(msg.sender, amountOut);
-        emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut);
+    uint256 fee; uint256 amountToSwap;
+    unchecked { fee = (amountIn * protocolFeeBps) / BPS_DENOMINATOR; amountToSwap = amountIn - fee; }
+    uint256 sum;
+    for (uint256 i; i < n;) {
+        if (!allowedTargets[routes.targets[i]]) revert TargetNotAllowed();
+        sum += routes.amounts[i];
+        unchecked { ++i; }
     }
+    if (sum != amountToSwap) revert RouteAmountMismatch();
+
+    // Permit2 support (signature.length > 0 = use Permit2, otherwise legacy safeTransferFrom)
+    if (signature.length > 0) {
+        if (permit.token != tokenIn || permit.amount != amountIn) revert InvalidParams();
+        PERMIT2.permitTransferFrom(
+            permit,
+            IPermit2.SignatureTransferDetails({to: address(this), requestedAmount: amountIn}),
+            msg.sender,
+            signature
+        );
+    } else {
+        tokenIn.safeTransferFrom(msg.sender, address(this), amountIn);
+    }
+
+    if (fee > 0) tokenIn.safeTransfer(feeCollector, fee);
+
+    uint256 balBefore = tokenOut.balanceOf(address(this));
+    for (uint256 i; i < n;) {
+        address target = routes.targets[i];
+        tokenIn.safeApprove(target, routes.amounts[i]);
+        (bool ok,) = target.call(routes.callDatas[i]);
+        if (!ok) revert SwapFailed();
+        tokenIn.safeApprove(target, 0);
+        unchecked { ++i; }
+    }
+
+    unchecked { amountOut = tokenOut.balanceOf(address(this)) - balBefore; }
+    if (amountOut < minAmountOut) revert InsufficientOutput();
+
+    if (directSwapSurplusSplitBps > 0 && amountOut > minAmountOut) {
+        uint256 surplus; uint256 protocolShare;
+        unchecked {
+            surplus = amountOut - minAmountOut;
+            protocolShare = (surplus * directSwapSurplusSplitBps) / BPS_DENOMINATOR;
+            amountOut = amountOut - protocolShare;
+        }
+        if (protocolShare > 0) tokenOut.safeTransfer(feeCollector, protocolShare);
+        emit SurplusCaptured(bytes32(0), tokenOut, surplus, protocolShare, surplus - protocolShare);
+    }
+
+    tokenOut.safeTransfer(msg.sender, amountOut);
+    emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut);
+}
 
     modifier onlyAuthorizedMatcher() {
         if (!authorizedMatchers[msg.sender]) revert NotAuthorizedMatcher();
