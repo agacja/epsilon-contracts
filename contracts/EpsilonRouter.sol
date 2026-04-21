@@ -131,7 +131,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     address[] public fallbackOracles;
 
     uint16 public protocolFeeBps = 10;
-    uint16 public keeperFeeBps = 5;
+    uint16 public maxKeeperFeeBps = 500;  // 5% cap — keeper cannot pass more than this
     uint16 public maxReferralFeeBps = 100;
     uint256 public minExecutionValue = 100e6;
 
@@ -141,6 +141,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     mapping(address => bool) public globalKeepers;
     mapping(address => bool) public trustedKeepers;
     mapping(address => bool) public authorizedMatchers;
+
+    // Per-tx keeper fee, set at the start of fillOrder/executeDca/executeTrailing.
+    // Transient — cleared after each tx. Avoids threading the param through every internal call.
+    uint16 private _currentKeeperFeeBps;
 
     uint16 public surplusSplitBps = 5000;
     uint16 public directSwapSurplusSplitBps = 5000;
@@ -292,8 +296,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     function fillOrder(
         Order calldata order,
         bytes calldata signature,
-        SwapRoutes calldata routes
+        SwapRoutes calldata routes,
+        uint16 keeperFeeBps
     ) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
+        _currentKeeperFeeBps = keeperFeeBps;
         bytes32 orderHash = hashOrder(order);
         address maker = order.maker;
 
@@ -320,7 +327,9 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, 0);
     }
 
-    function executeDcaOrder(Order calldata order, bytes calldata signature, DcaExecutionParams calldata params) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+    function executeDcaOrder(Order calldata order, bytes calldata signature, DcaExecutionParams calldata params, uint16 keeperFeeBps) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
+        _currentKeeperFeeBps = keeperFeeBps;
         bytes32 orderHash = hashOrder(order);
         address maker = order.maker;
         OrderData storage data = orderData[orderHash];
@@ -396,7 +405,9 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         }
     }
 
-    function executeTrailingStop(Order calldata order, bytes calldata signature, TrailingExecutionParams calldata params) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+    function executeTrailingStop(Order calldata order, bytes calldata signature, TrailingExecutionParams calldata params, uint16 keeperFeeBps) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
+        _currentKeeperFeeBps = keeperFeeBps;
         bytes32 orderHash = hashOrder(order);
         address maker = order.maker;
         OrderData storage data = orderData[orderHash];
@@ -510,7 +521,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 amountToSwap;
         unchecked {
             amountToSwap = order.makerTraits.takeFeesInTokenIn()
-                ? makingAmount - ((makingAmount * (protocolFeeBps + keeperFeeBps + order.referralFeeBps)) / BPS_DENOMINATOR)
+                ? makingAmount - ((makingAmount * (protocolFeeBps + _currentKeeperFeeBps + order.referralFeeBps)) / BPS_DENOMINATOR)
                 : makingAmount;
         }
 
@@ -536,73 +547,72 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, 0);
     }
 
-
     function swap(
-    address tokenIn,
-    address tokenOut,
-    uint256 amountIn,
-    uint256 minAmountOut,
-    SwapRoutes calldata routes,
-    IPermit2.PermitTransferFrom calldata permit,
-    bytes calldata signature
-) external nonReentrant whenNotPaused returns (uint256 amountOut) {
-    if (amountIn == 0) revert SwapWithZeroAmount();
-    uint256 n = routes.targets.length;
-    if (n == 0) revert EmptyRoutes();
-    if (n != routes.callDatas.length || n != routes.amounts.length) revert LengthMismatch();
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        uint256 expectedAmountOut,
+        uint256 minAmountOut,
+        SwapRoutes calldata routes,
+        IPermit2.PermitTransferFrom calldata permit,
+        bytes calldata signature
+    ) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+        if (amountIn == 0) revert SwapWithZeroAmount();
+        uint256 n = routes.targets.length;
+        if (n == 0) revert EmptyRoutes();
+        if (n != routes.callDatas.length || n != routes.amounts.length) revert LengthMismatch();
 
-    uint256 fee; uint256 amountToSwap;
-    unchecked { fee = (amountIn * protocolFeeBps) / BPS_DENOMINATOR; amountToSwap = amountIn - fee; }
-    uint256 sum;
-    for (uint256 i; i < n;) {
-        if (!allowedTargets[routes.targets[i]]) revert TargetNotAllowed();
-        sum += routes.amounts[i];
-        unchecked { ++i; }
-    }
-    if (sum != amountToSwap) revert RouteAmountMismatch();
-
-    // Permit2 support (signature.length > 0 = use Permit2, otherwise legacy safeTransferFrom)
-    if (signature.length > 0) {
-        if (permit.token != tokenIn || permit.amount != amountIn) revert InvalidParams();
-        PERMIT2.permitTransferFrom(
-            permit,
-            IPermit2.SignatureTransferDetails({to: address(this), requestedAmount: amountIn}),
-            msg.sender,
-            signature
-        );
-    } else {
-        tokenIn.safeTransferFrom(msg.sender, address(this), amountIn);
-    }
-
-    if (fee > 0) tokenIn.safeTransfer(feeCollector, fee);
-
-    uint256 balBefore = tokenOut.balanceOf(address(this));
-    for (uint256 i; i < n;) {
-        address target = routes.targets[i];
-        tokenIn.safeApprove(target, routes.amounts[i]);
-        (bool ok,) = target.call(routes.callDatas[i]);
-        if (!ok) revert SwapFailed();
-        tokenIn.safeApprove(target, 0);
-        unchecked { ++i; }
-    }
-
-    unchecked { amountOut = tokenOut.balanceOf(address(this)) - balBefore; }
-    if (amountOut < minAmountOut) revert InsufficientOutput();
-
-    if (directSwapSurplusSplitBps > 0 && amountOut > minAmountOut) {
-        uint256 surplus; uint256 protocolShare;
-        unchecked {
-            surplus = amountOut - minAmountOut;
-            protocolShare = (surplus * directSwapSurplusSplitBps) / BPS_DENOMINATOR;
-            amountOut = amountOut - protocolShare;
+        uint256 fee; uint256 amountToSwap;
+        unchecked { fee = (amountIn * protocolFeeBps) / BPS_DENOMINATOR; amountToSwap = amountIn - fee; }
+        uint256 sum;
+        for (uint256 i; i < n;) {
+            if (!allowedTargets[routes.targets[i]]) revert TargetNotAllowed();
+            sum += routes.amounts[i];
+            unchecked { ++i; }
         }
-        if (protocolShare > 0) tokenOut.safeTransfer(feeCollector, protocolShare);
-        emit SurplusCaptured(bytes32(0), tokenOut, surplus, protocolShare, surplus - protocolShare);
-    }
+        if (sum != amountToSwap) revert RouteAmountMismatch();
 
-    tokenOut.safeTransfer(msg.sender, amountOut);
-    emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut);
-}
+        if (signature.length > 0) {
+            if (permit.token != tokenIn || permit.amount != amountIn) revert InvalidParams();
+            PERMIT2.permitTransferFrom(
+                permit,
+                IPermit2.SignatureTransferDetails({to: address(this), requestedAmount: amountIn}),
+                msg.sender,
+                signature
+            );
+        } else {
+            tokenIn.safeTransferFrom(msg.sender, address(this), amountIn);
+        }
+
+        if (fee > 0) tokenIn.safeTransfer(feeCollector, fee);
+
+        uint256 balBefore = tokenOut.balanceOf(address(this));
+        for (uint256 i; i < n;) {
+            address target = routes.targets[i];
+            tokenIn.safeApprove(target, routes.amounts[i]);
+            (bool ok,) = target.call(routes.callDatas[i]);
+            if (!ok) revert SwapFailed();
+            tokenIn.safeApprove(target, 0);
+            unchecked { ++i; }
+        }
+
+        unchecked { amountOut = tokenOut.balanceOf(address(this)) - balBefore; }
+        if (amountOut < minAmountOut) revert InsufficientOutput();
+
+        if (directSwapSurplusSplitBps > 0 && expectedAmountOut > 0 && amountOut > expectedAmountOut) {
+            uint256 surplus; uint256 protocolShare;
+            unchecked {
+                surplus = amountOut - expectedAmountOut;
+                protocolShare = (surplus * directSwapSurplusSplitBps) / BPS_DENOMINATOR;
+                amountOut = amountOut - protocolShare;
+            }
+            if (protocolShare > 0) tokenOut.safeTransfer(feeCollector, protocolShare);
+            emit SurplusCaptured(bytes32(0), tokenOut, surplus, protocolShare, surplus - protocolShare);
+        }
+
+        tokenOut.safeTransfer(msg.sender, amountOut);
+        emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut);
+    }
 
     modifier onlyAuthorizedMatcher() {
         if (!authorizedMatchers[msg.sender]) revert NotAuthorizedMatcher();
@@ -614,8 +624,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         bytes calldata signature,
         uint256 fillAmount,
         address recipient,
-        address keeperRecipient
+        address keeperRecipient,
+        uint16 keeperFeeBps
     ) external nonReentrant whenNotPaused onlyAuthorizedMatcher returns (uint256 netToRecipient, uint256 oraclePrice) {
+        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
+        _currentKeeperFeeBps = keeperFeeBps;
         if (fillAmount == 0) revert SwapWithZeroAmount();
         bytes32 orderHash = hashOrder(order);
         _validateMatchSig(order.maker, orderHash, signature);
@@ -639,8 +652,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 overflowAmount,
         address recipient,
         address keeperRecipient,
-        SwapRoutes calldata overflowRoutes
+        SwapRoutes calldata overflowRoutes,
+        uint16 keeperFeeBps
     ) external nonReentrant whenNotPaused onlyAuthorizedMatcher returns (uint256 ringNet, uint256 overflowOut, uint256 oraclePrice) {
+        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
+        _currentKeeperFeeBps = keeperFeeBps;
         if (ringAmount == 0) revert SwapWithZeroAmount();
         bytes32 orderHash = hashOrder(order);
         _validateMatchSig(order.maker, orderHash, signature);
@@ -679,9 +695,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
         token.safeTransferFrom(from, address(this), amount);
         uint256 pFee; uint256 kFee; uint256 rFee;
+        uint16 kFeeBps = _currentKeeperFeeBps;
         unchecked {
             pFee = (amount * matchingFeeBps) / BPS_DENOMINATOR;
-            kFee = (amount * keeperFeeBps) / BPS_DENOMINATOR;
+            kFee = (amount * kFeeBps) / BPS_DENOMINATOR;
             rFee = (amount * referralFeeBps) / BPS_DENOMINATOR;
         }
         if (pFee > 0) token.safeTransfer(feeCollector, pFee);
@@ -808,7 +825,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     function _feeAdjustedAmount(Order calldata order, uint256 makingAmount) internal view returns (uint256 amountToSwap) {
         unchecked {
             amountToSwap = order.makerTraits.takeFeesInTokenIn()
-                ? makingAmount - ((makingAmount * (protocolFeeBps + keeperFeeBps + order.referralFeeBps)) / BPS_DENOMINATOR)
+                ? makingAmount - ((makingAmount * (protocolFeeBps + _currentKeeperFeeBps + order.referralFeeBps)) / BPS_DENOMINATOR)
                 : makingAmount;
         }
     }
@@ -861,11 +878,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 keeperFee;
         uint256 referralFee;
         uint256 userAmount;
+        uint16 kFeeBps = _currentKeeperFeeBps;
 
-        // Total fees <= 3000 BPS = 30%, so userAmount is always positive
         unchecked {
             protocolFee = (amount * protocolFeeBps) / BPS_DENOMINATOR;
-            keeperFee = (amount * keeperFeeBps) / BPS_DENOMINATOR;
+            keeperFee = (amount * kFeeBps) / BPS_DENOMINATOR;
             referralFee = (amount * order.referralFeeBps) / BPS_DENOMINATOR;
             userAmount = amount - protocolFee - keeperFee - referralFee;
         }
@@ -985,7 +1002,15 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     function setGlobalKeeper(address keeper, bool status) external onlyOwnerOrManager { globalKeepers[keeper] = status; }
     function setTrustedKeeper(address keeper, bool status) external onlyOwnerOrManager { trustedKeepers[keeper] = status; }
     function setAuthorizedMatcher(address matcher, bool allowed) external onlyOwnerOrManager { authorizedMatchers[matcher] = allowed; emit MatcherAuthorized(matcher, allowed); }
-    function setProtocolFee(uint16 feeBps, uint16 _keeperFeeBps, address collector) external onlyOwnerOrManager { if (feeBps > 1000 || _keeperFeeBps > 1000) revert FeeTooHigh(); protocolFeeBps = feeBps; keeperFeeBps = _keeperFeeBps; feeCollector = collector; }
+    function setProtocolFee(uint16 feeBps, address collector) external onlyOwnerOrManager {
+        if (feeBps > 1000) revert FeeTooHigh();
+        protocolFeeBps = feeBps;
+        feeCollector = collector;
+    }
+    function setMaxKeeperFee(uint16 maxBps) external onlyOwnerOrManager {
+        if (maxBps > 1000) revert FeeTooHigh();
+        maxKeeperFeeBps = maxBps;
+    }
     function setMaxReferralFee(uint16 feeBps) external onlyOwnerOrManager { if (feeBps > 1000) revert FeeTooHigh(); maxReferralFeeBps = feeBps; }
     function setMinExecutionValue(uint256 value) external onlyOwnerOrManager { minExecutionValue = value; }
     function setSurplusSplit(uint16 _orderSplitBps, uint16 _directSwapSplitBps) external onlyOwnerOrManager { if (_orderSplitBps > BPS_DENOMINATOR || _directSwapSplitBps > BPS_DENOMINATOR) revert SurplusSplitTooHigh(); surplusSplitBps = _orderSplitBps; directSwapSurplusSplitBps = _directSwapSplitBps; }

@@ -20,14 +20,15 @@ interface IEpsilonRouter {
     function hashOrder(Order calldata order) external view returns (bytes32);
     function globalKeepers(address keeper) external view returns (bool);
     function matchingFeeBps() external view returns (uint16);
-    function keeperFeeBps() external view returns (uint16);
+    function maxKeeperFeeBps() external view returns (uint16);
 
     function matcherPullLeg(
         Order calldata order,
         bytes calldata signature,
         uint256 fillAmount,
         address recipient,
-        address keeperRecipient
+        address keeperRecipient,
+        uint16 keeperFeeBps
     ) external returns (uint256 netToRecipient, uint256 oraclePrice);
 
     function matcherExecuteHybridLeg(
@@ -37,7 +38,8 @@ interface IEpsilonRouter {
         uint256 overflowAmount,
         address recipient,
         address keeperRecipient,
-        SwapRoutes calldata overflowRoutes
+        SwapRoutes calldata overflowRoutes,
+        uint16 keeperFeeBps
     ) external returns (uint256 ringNet, uint256 overflowOut, uint256 oraclePrice);
 }
 
@@ -99,11 +101,12 @@ contract EpsilonMatcher is ProxyConnector {
         bytes calldata signature,
         uint256 fillAmount,
         address recipient,
-        address keeperRecipient
+        address keeperRecipient,
+        uint16 keeperFeeBps
     ) private returns (uint256 netToRecipient, uint256 oraclePrice) {
         bytes memory encoded = abi.encodeCall(
             IEpsilonRouter.matcherPullLeg,
-            (order, signature, fillAmount, recipient, keeperRecipient)
+            (order, signature, fillAmount, recipient, keeperRecipient, keeperFeeBps)
         );
         bytes memory result = proxyCalldata(address(ROUTER), encoded, false);
         (netToRecipient, oraclePrice) = abi.decode(result, (uint256, uint256));
@@ -117,11 +120,12 @@ contract EpsilonMatcher is ProxyConnector {
         uint256 overflowAmount,
         address recipient,
         address keeperRecipient,
-        SwapRoutes calldata overflowRoutes
+        SwapRoutes calldata overflowRoutes,
+        uint16 keeperFeeBps
     ) private returns (uint256 ringNet, uint256 overflowOut, uint256 oraclePrice) {
         bytes memory encoded = abi.encodeCall(
             IEpsilonRouter.matcherExecuteHybridLeg,
-            (order, signature, ringAmount, overflowAmount, recipient, keeperRecipient, overflowRoutes)
+            (order, signature, ringAmount, overflowAmount, recipient, keeperRecipient, overflowRoutes, keeperFeeBps)
         );
         bytes memory result = proxyCalldata(address(ROUTER), encoded, false);
         (ringNet, overflowOut, oraclePrice) = abi.decode(result, (uint256, uint256, uint256));
@@ -133,7 +137,8 @@ contract EpsilonMatcher is ProxyConnector {
         bytes calldata sellSig,
         Order calldata buyOrder,
         bytes calldata buySig,
-        uint256 matchAmountA
+        uint256 matchAmountA,
+        uint16 keeperFeeBps
     ) external onlyKeeper returns (uint256 amountB) {
         if (matchAmountA == 0) revert SwapWithZeroAmount();
         if (sellOrder.tokenIn != buyOrder.tokenOut || sellOrder.tokenOut != buyOrder.tokenIn) revert OrdersNotOpposite();
@@ -145,7 +150,7 @@ contract EpsilonMatcher is ProxyConnector {
         address sellRecv = sellOrder.receiver != address(0) ? sellOrder.receiver : sellOrder.maker;
 
         // Leg 1: pull tokenA from sell.maker, deliver net to buyer
-        (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, matchAmountA, buyRecv, msg.sender);
+        (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, matchAmountA, buyRecv, msg.sender, keeperFeeBps);
 
         // Compute amount of tokenB owed to seller at oracle clearing price
         uint256 sellDec = 10 ** IERC20Metadata(sellOrder.tokenIn).decimals();
@@ -153,7 +158,7 @@ contract EpsilonMatcher is ProxyConnector {
         if (amountB == 0) revert InvalidAmount();
 
         // Leg 2: pull tokenB from buy.maker, deliver net to seller
-        _callMatcherPullLeg(buyOrder, buySig, amountB, sellRecv, msg.sender);
+        _callMatcherPullLeg(buyOrder, buySig, amountB, sellRecv, msg.sender, keeperFeeBps);
 
         emit OrdersMatched(sellHash, buyHash, msg.sender, matchAmountA, amountB, oraclePrice);
     }
@@ -164,17 +169,28 @@ contract EpsilonMatcher is ProxyConnector {
         bytes calldata sellSig,
         Order[] calldata buyOrders,
         bytes[] calldata buySigs,
-        uint256[] calldata matchAmounts
+        uint256[] calldata matchAmounts,
+        uint16 keeperFeeBps
     ) external onlyKeeper {
         uint256 len = buyOrders.length;
         if (len == 0 || len != buySigs.length || len != matchAmounts.length) revert LengthMismatch();
 
+        _batchMatchInner(sellOrder, sellSig, buyOrders, buySigs, matchAmounts, keeperFeeBps);
+    }
+
+    function _batchMatchInner(
+        Order calldata sellOrder,
+        bytes calldata sellSig,
+        Order[] calldata buyOrders,
+        bytes[] calldata buySigs,
+        uint256[] calldata matchAmounts,
+        uint16 keeperFeeBps
+    ) private {
         bytes32 sellHash = ROUTER.hashOrder(sellOrder);
         address sellRecv = sellOrder.receiver != address(0) ? sellOrder.receiver : sellOrder.maker;
         uint256 sellDec = 10 ** IERC20Metadata(sellOrder.tokenIn).decimals();
 
-     
-        for (uint256 i; i < len;) {
+        for (uint256 i; i < buyOrders.length;) {
             uint256 amtA = matchAmounts[i];
             if (amtA == 0) revert SwapWithZeroAmount();
 
@@ -182,23 +198,15 @@ contract EpsilonMatcher is ProxyConnector {
             if (sellOrder.tokenIn != buy.tokenOut || sellOrder.tokenOut != buy.tokenIn) revert OrdersNotOpposite();
 
             address buyRecv = buy.receiver != address(0) ? buy.receiver : buy.maker;
-            bytes32 buyHash = ROUTER.hashOrder(buy);
 
-            // Leg 1: sell -> buyer (pull amtA from sell.maker, net to buyRecv)
-            // Pass sellSig only on first iteration; after that the sell order has been touched.
-            // (For signature-only orders, sellSig must remain valid — this is OK because
-            // _validateMatchSig re-verifies the signature until data.exists is true. For
-            // remaining-invalidator orders data.exists never flips on a pure match, so every
-            // call re-verifies the same sig — which is fine.)
-            (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, amtA, buyRecv, msg.sender);
+            (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, amtA, buyRecv, msg.sender, keeperFeeBps);
 
             uint256 amtB = (amtA * oraclePrice) / sellDec;
             if (amtB == 0) revert InvalidAmount();
 
-            // Leg 2: buyer -> seller (pull amtB from buy.maker, net to sellRecv)
-            _callMatcherPullLeg(buy, buySigs[i], amtB, sellRecv, msg.sender);
+            _callMatcherPullLeg(buy, buySigs[i], amtB, sellRecv, msg.sender, keeperFeeBps);
 
-            emit OrdersMatched(sellHash, buyHash, msg.sender, amtA, amtB, oraclePrice);
+            emit OrdersMatched(sellHash, ROUTER.hashOrder(buy), msg.sender, amtA, amtB, oraclePrice);
             unchecked { ++i; }
         }
     }
@@ -208,7 +216,8 @@ contract EpsilonMatcher is ProxyConnector {
     function matchRingOrders(
         Order[] calldata orders,
         bytes[] calldata signatures,
-        uint256[] calldata amounts
+        uint256[] calldata amounts,
+        uint16 keeperFeeBps
     ) external onlyKeeper {
         uint256 n = orders.length;
         if (n < 3 || n > 10) revert RingTooSmall();
@@ -235,7 +244,7 @@ contract EpsilonMatcher is ProxyConnector {
         for (uint256 i; i < n;) {
             uint256 prev = (i + n - 1) % n;
             address prevReceiver = orders[prev].receiver != address(0) ? orders[prev].receiver : orders[prev].maker;
-            (, uint256 oraclePrice) = _callMatcherPullLeg(orders[i], signatures[i], amounts[i], prevReceiver, msg.sender);
+            (, uint256 oraclePrice) = _callMatcherPullLeg(orders[i], signatures[i], amounts[i], prevReceiver, msg.sender, keeperFeeBps);
             oraclePrices[i] = oraclePrice;
 
             uint256 decimalsIn = 10 ** IERC20Metadata(orders[i].tokenIn).decimals();
@@ -247,7 +256,7 @@ contract EpsilonMatcher is ProxyConnector {
 
         // Loop 3: ring fairness (each leg must receive net-of-fees >= oracle-fair output minus slippage)
         uint256 _matchingFeeBps = ROUTER.matchingFeeBps();
-        uint256 _keeperFeeBps = ROUTER.keeperFeeBps();
+        uint256 _keeperFeeBps = keeperFeeBps;
         for (uint256 i; i < n;) {
             uint256 next = (i + 1) % n;
             uint256 totalFeeBps = _matchingFeeBps + _keeperFeeBps + orders[next].referralFeeBps;
@@ -269,7 +278,8 @@ contract EpsilonMatcher is ProxyConnector {
     /// @notice Hybrid ring settlement: P2P at bottleneck flow + per-leg DEX overflow for excess
     function matchRingOrdersHybrid(
         Order[] calldata orders,
-        HybridRingParams calldata p
+        HybridRingParams calldata p,
+        uint16 keeperFeeBps
     ) external onlyKeeper {
         uint256 n = orders.length;
         if (n < 3 || n > 10) revert RingTooSmall();
@@ -307,7 +317,8 @@ contract EpsilonMatcher is ProxyConnector {
                 overflowAmount,
                 prevReceiver,
                 msg.sender,
-                p.overflows[i].routes
+                p.overflows[i].routes,
+                keeperFeeBps
             );
 
             uint256 decimalsIn = 10 ** IERC20Metadata(orders[i].tokenIn).decimals();
@@ -319,7 +330,7 @@ contract EpsilonMatcher is ProxyConnector {
 
         // Loop 3: ring fairness + events
         uint256 _matchingFeeBps = ROUTER.matchingFeeBps();
-        uint256 _keeperFeeBps = ROUTER.keeperFeeBps();
+        uint256 _keeperFeeBps = keeperFeeBps;
         for (uint256 i; i < n;) {
             uint256 next = (i + 1) % n;
             uint256 totalFeeBps = _matchingFeeBps + _keeperFeeBps + orders[next].referralFeeBps;
