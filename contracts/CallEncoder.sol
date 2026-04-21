@@ -117,6 +117,36 @@ contract CallEncoder {
         );
     }
     
+    /* ========== AERODROME (VELODROME V2 FORKS) ==========
+     * swapExactTokensForTokens on the Aerodrome/Velodrome Router. The `routes`
+     * array uses the (from, to, stable, factory) tuple that V2 forks expect.
+     */
+    struct AerodromeRoute {
+        address from;
+        address to;
+        bool stable;
+        address factory;
+    }
+
+    function encodeAerodromeSwap(
+        address router,
+        uint256 amountIn,
+        uint256 amountOutMin,
+        AerodromeRoute[] calldata routes,
+        address to,
+        uint256 deadline
+    ) external pure returns (address target, bytes memory callData) {
+        target = router;
+        callData = abi.encodeWithSignature(
+            "swapExactTokensForTokens(uint256,uint256,(address,address,bool,address)[],address,uint256)",
+            amountIn,
+            amountOutMin,
+            routes,
+            to,
+            deadline
+        );
+    }
+
     /* ========== HELPERS ========== */
     function encodeUniswapV3Path(
         address[] memory tokens,
