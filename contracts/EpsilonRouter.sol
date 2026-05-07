@@ -745,6 +745,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     }
 
     function _registerBase(Order calldata order, address _keeper) internal returns (bytes32 orderHash) {
+        if (msg.sender != order.maker) revert Unauthorized();
         _validateOrderParams(order);
         orderHash = hashOrder(order);
         if (orderData[orderHash].exists) revert AlreadyRegistered();
