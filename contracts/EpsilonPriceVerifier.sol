@@ -228,8 +228,8 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
 
         (uint256[] memory values, uint256 timestamp) = getOracleNumericValuesAndTimestampFromTxMsg(feedIds);
 
-        // Validate price freshness
-        if (block.timestamp > timestamp + maxPriceStaleness) revert PriceStale();
+        // Validate price freshness (Redstone timestamps are in milliseconds)
+        if (block.timestamp > (timestamp / 1000) + maxPriceStaleness) revert PriceStale();
 
         uint256 priceIn = values[0];
         uint256 priceOut = values[1];
@@ -290,14 +290,14 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
 
         (uint256[] memory values, uint256 timestamp) = getOracleNumericValuesAndTimestampFromTxMsg(feedIds);
 
-        // Validate price freshness
-        if (block.timestamp > timestamp + maxPriceStaleness) revert PriceStale();
+        // Validate price freshness (Redstone timestamps are in milliseconds)
+        if (block.timestamp > (timestamp / 1000) + maxPriceStaleness) revert PriceStale();
 
         uint256 priceIn = values[0];
         uint256 priceOut = values[1];
 
         if (priceIn == 0 || priceOut == 0) revert InvalidPrice();
-        
+
         uint8 decimalsIn = IERC20Metadata(tokenIn).decimals();
         uint8 decimalsOut = IERC20Metadata(tokenOut).decimals();
         
@@ -348,8 +348,8 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
 
         (uint256[] memory values, uint256 timestamp) = getOracleNumericValuesAndTimestampFromTxMsg(feedIds);
 
-        // Validate price freshness
-        if (block.timestamp > timestamp + maxPriceStaleness) revert PriceStale();
+        // Validate price freshness (Redstone timestamps are in milliseconds)
+        if (block.timestamp > (timestamp / 1000) + maxPriceStaleness) revert PriceStale();
 
         return values[0];
     }

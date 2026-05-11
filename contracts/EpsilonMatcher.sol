@@ -84,6 +84,7 @@ contract EpsilonMatcher is ProxyConnector {
     error RingNotClosed();
     error RingPriceUnfair();
     error InvalidAmount();
+    error SlippageExceeded();
     error DuplicateOrder();
 
     modifier onlyKeeper() {
@@ -96,6 +97,37 @@ contract EpsilonMatcher is ProxyConnector {
     }
 
     /// @dev Calls router.matcherPullLeg, forwarding Redstone payload suffix from this contract's msg.data
+    function _ringFairnessCheck(
+        Order[] calldata orders,
+        bytes32[] memory hashes,
+        uint256[] calldata amounts,
+        uint256[] memory outputAmounts,
+        uint16 keeperFeeBps,
+        uint256 n
+    ) private {
+        uint256 _matchingFeeBps = ROUTER.matchingFeeBps();
+        for (uint256 i; i < n;) {
+            uint256 next = (i + 1) % n;
+            uint256 totalFeeBps = _matchingFeeBps + keeperFeeBps + orders[next].referralFeeBps;
+            uint256 netReceived;
+            unchecked { netReceived = amounts[next] - (amounts[next] * totalFeeBps) / BPS_DENOMINATOR; }
+            uint256 maxSlippage = orders[i].makerTraits.maxSlippageBps();
+            if (maxSlippage == 0) maxSlippage = totalFeeBps;
+            uint256 minAcceptable;
+            unchecked { minAcceptable = (outputAmounts[i] * (BPS_DENOMINATOR - maxSlippage)) / BPS_DENOMINATOR; }
+            if (netReceived < minAcceptable) revert RingPriceUnfair();
+            emit OrdersMatched(hashes[i], hashes[next], msg.sender, amounts[i], amounts[next], 0);
+            unchecked { ++i; }
+        }
+    }
+
+    function _checkMatchSlippage(uint256 netReceived, uint256 grossAmount, uint256 makerSlippage, uint16 keeperFeeBps) private view {
+        if (makerSlippage == 0) makerSlippage = keeperFeeBps + ROUTER.matchingFeeBps();
+        uint256 minAcceptable;
+        unchecked { minAcceptable = (grossAmount * (BPS_DENOMINATOR - makerSlippage)) / BPS_DENOMINATOR; }
+        if (netReceived < minAcceptable) revert SlippageExceeded();
+    }
+
     function _callMatcherPullLeg(
         Order calldata order,
         bytes calldata signature,
@@ -143,24 +175,19 @@ contract EpsilonMatcher is ProxyConnector {
         if (matchAmountA == 0) revert SwapWithZeroAmount();
         if (sellOrder.tokenIn != buyOrder.tokenOut || sellOrder.tokenOut != buyOrder.tokenIn) revert OrdersNotOpposite();
 
-        bytes32 sellHash = ROUTER.hashOrder(sellOrder);
-        bytes32 buyHash = ROUTER.hashOrder(buyOrder);
-
         address buyRecv = buyOrder.receiver != address(0) ? buyOrder.receiver : buyOrder.maker;
         address sellRecv = sellOrder.receiver != address(0) ? sellOrder.receiver : sellOrder.maker;
 
-        // Leg 1: pull tokenA from sell.maker, deliver net to buyer
-        (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, matchAmountA, buyRecv, msg.sender, keeperFeeBps);
+        (uint256 sellNet, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, matchAmountA, buyRecv, msg.sender, keeperFeeBps);
+        _checkMatchSlippage(sellNet, matchAmountA, sellOrder.makerTraits.maxSlippageBps(), keeperFeeBps);
 
-        // Compute amount of tokenB owed to seller at oracle clearing price
-        uint256 sellDec = 10 ** IERC20Metadata(sellOrder.tokenIn).decimals();
-        amountB = (matchAmountA * oraclePrice) / sellDec;
+        amountB = (matchAmountA * oraclePrice) / (10 ** IERC20Metadata(sellOrder.tokenIn).decimals());
         if (amountB == 0) revert InvalidAmount();
 
-        // Leg 2: pull tokenB from buy.maker, deliver net to seller
-        _callMatcherPullLeg(buyOrder, buySig, amountB, sellRecv, msg.sender, keeperFeeBps);
+        (uint256 buyNet,) = _callMatcherPullLeg(buyOrder, buySig, amountB, sellRecv, msg.sender, keeperFeeBps);
+        _checkMatchSlippage(buyNet, amountB, buyOrder.makerTraits.maxSlippageBps(), keeperFeeBps);
 
-        emit OrdersMatched(sellHash, buyHash, msg.sender, matchAmountA, amountB, oraclePrice);
+        emit OrdersMatched(ROUTER.hashOrder(sellOrder), ROUTER.hashOrder(buyOrder), msg.sender, matchAmountA, amountB, oraclePrice);
     }
 
     /// @notice Match one sell order against multiple buy orders in a single TX
@@ -199,12 +226,14 @@ contract EpsilonMatcher is ProxyConnector {
 
             address buyRecv = buy.receiver != address(0) ? buy.receiver : buy.maker;
 
-            (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, amtA, buyRecv, msg.sender, keeperFeeBps);
+            (uint256 sellNet, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, amtA, buyRecv, msg.sender, keeperFeeBps);
+            _checkMatchSlippage(sellNet, amtA, sellOrder.makerTraits.maxSlippageBps(), keeperFeeBps);
 
             uint256 amtB = (amtA * oraclePrice) / sellDec;
             if (amtB == 0) revert InvalidAmount();
 
-            _callMatcherPullLeg(buy, buySigs[i], amtB, sellRecv, msg.sender, keeperFeeBps);
+            (uint256 buyNet,) = _callMatcherPullLeg(buy, buySigs[i], amtB, sellRecv, msg.sender, keeperFeeBps);
+            _checkMatchSlippage(buyNet, amtB, buy.makerTraits.maxSlippageBps(), keeperFeeBps);
 
             emit OrdersMatched(sellHash, ROUTER.hashOrder(buy), msg.sender, amtA, amtB, oraclePrice);
             unchecked { ++i; }
@@ -240,7 +269,6 @@ contract EpsilonMatcher is ProxyConnector {
         }
 
         // Loop 2: pull each leg via router primitive. Router enforces sig/expiry/oracle/invalidation.
-        // Each leg sends its tokenIn to the PREVIOUS ring member's receiver (the one that wants it).
         for (uint256 i; i < n;) {
             uint256 prev = (i + n - 1) % n;
             address prevReceiver = orders[prev].receiver != address(0) ? orders[prev].receiver : orders[prev].maker;
@@ -254,23 +282,8 @@ contract EpsilonMatcher is ProxyConnector {
             unchecked { ++i; }
         }
 
-        // Loop 3: ring fairness (each leg must receive net-of-fees >= oracle-fair output minus slippage)
-        uint256 _matchingFeeBps = ROUTER.matchingFeeBps();
-        uint256 _keeperFeeBps = keeperFeeBps;
-        for (uint256 i; i < n;) {
-            uint256 next = (i + 1) % n;
-            uint256 totalFeeBps = _matchingFeeBps + _keeperFeeBps + orders[next].referralFeeBps;
-            uint256 netReceived;
-            unchecked { netReceived = amounts[next] - (amounts[next] * totalFeeBps) / BPS_DENOMINATOR; }
-            uint256 maxSlippage = orders[i].makerTraits.maxSlippageBps();
-            if (maxSlippage == 0) maxSlippage = totalFeeBps;
-            uint256 minAcceptable;
-            unchecked { minAcceptable = (outputAmounts[i] * (BPS_DENOMINATOR - maxSlippage)) / BPS_DENOMINATOR; }
-            if (netReceived < minAcceptable) revert RingPriceUnfair();
-
-            emit OrdersMatched(hashes[i], hashes[next], msg.sender, amounts[i], amounts[next], 0);
-            unchecked { ++i; }
-        }
+        // Loop 3: ring fairness check per leg
+        _ringFairnessCheck(orders, hashes, amounts, outputAmounts, keeperFeeBps, n);
 
         emit RingMatched(keccak256(abi.encodePacked(hashes)), msg.sender, n);
     }
@@ -328,23 +341,8 @@ contract EpsilonMatcher is ProxyConnector {
             unchecked { ++i; }
         }
 
-        // Loop 3: ring fairness + events
-        uint256 _matchingFeeBps = ROUTER.matchingFeeBps();
-        uint256 _keeperFeeBps = keeperFeeBps;
-        for (uint256 i; i < n;) {
-            uint256 next = (i + 1) % n;
-            uint256 totalFeeBps = _matchingFeeBps + _keeperFeeBps + orders[next].referralFeeBps;
-            uint256 netReceived;
-            unchecked { netReceived = p.ringAmounts[next] - (p.ringAmounts[next] * totalFeeBps) / BPS_DENOMINATOR; }
-            uint256 maxSlippage = orders[i].makerTraits.maxSlippageBps();
-            if (maxSlippage == 0) maxSlippage = totalFeeBps;
-            uint256 minAcceptable;
-            unchecked { minAcceptable = (outputAmounts[i] * (BPS_DENOMINATOR - maxSlippage)) / BPS_DENOMINATOR; }
-            if (netReceived < minAcceptable) revert RingPriceUnfair();
-
-            emit OrdersMatched(hashes[i], hashes[next], msg.sender, p.ringAmounts[i], p.ringAmounts[next], 0);
-            unchecked { ++i; }
-        }
+        // Loop 3: ring fairness check per leg
+        _ringFairnessCheck(orders, hashes, p.ringAmounts, outputAmounts, keeperFeeBps, n);
 
         emit RingMatched(keccak256(abi.encodePacked(hashes)), msg.sender, n);
     }

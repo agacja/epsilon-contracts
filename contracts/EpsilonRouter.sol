@@ -17,7 +17,8 @@ interface IERC1271 {
 }
 
 interface IPermit2 {
-    struct PermitTransferFrom { address token; uint256 amount; }
+    struct TokenPermissions { address token; uint256 amount; }
+    struct PermitTransferFrom { TokenPermissions permitted; uint256 nonce; uint256 deadline; }
     struct SignatureTransferDetails { address to; uint256 requestedAmount; }
     function permitTransferFrom(PermitTransferFrom calldata permit, SignatureTransferDetails calldata transferDetails, address owner, bytes calldata signature) external;
 }
@@ -56,6 +57,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     error NotTrailingOrder();
     error InvalidTrailPercent();
     error DcaCompleted();
+    error OrderCancelledOrFilled();
     error IntervalNotPassed();
     error NotTrailingStop();
     error PriceTooHigh();
@@ -80,6 +82,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     error NotAuthorizedMatcher();
     error NotOwnerOrManager();
     error EmptyRoutes();
+    error RouteAmountMismatch();
 
     struct SwapRoutes {
         address[] targets;
@@ -197,7 +200,6 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (msg.sender != owner() && msg.sender != manager) revert NotOwnerOrManager();
         _;
     }
-    error RouteAmountMismatch();
 
     modifier whenNotPaused() {
         if (_paused) revert ContractPaused();
@@ -308,6 +310,8 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         _checkReentrancy(order, orderHash, maker);
 
         _validateKeeper(orderHash);
+        if (order.makerTraits.allowMultipleFills()) revert NotDcaOrder();
+        if (order.makerTraits.isTrailing()) revert NotTrailingOrder();
         if (order.makerTraits.isExpired()) revert OrderExpired();
 
         uint256 currentPrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
@@ -319,9 +323,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (makingAmount == 0) revert SwapWithZeroAmount();
         _invalidateOrder(order, orderHash, makingAmount, makingAmount, maker);
         amountOut = _executeSwapRoutes(order, routes, makingAmount);
+        uint256 validationInput = _feeAdjustedAmount(order, makingAmount);
 
         bool skipValidation = _shouldSkipValidation(order, orderHash);
-        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, makingAmount, amountOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation);
+        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, validationInput, amountOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation);
 
         _finalizeFill(order, orderHash, maker, makingAmount, amountOut, currentPrice);
         emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, 0);
@@ -335,6 +340,12 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         OrderData storage data = orderData[orderHash];
         
         if (data.slot2 == 0 && !data.exists) {
+            if (order.makerTraits.useBitInvalidator()) {
+                if (_bitInvalidator[maker].checkSlot(order.makerTraits.nonce() >> 8) & (1 << (order.makerTraits.nonce() & 0xff)) != 0) revert OrderCancelledOrFilled();
+            } else {
+                if (!_remainingInvalidator[maker][orderHash].isNewOrder()) revert OrderCancelledOrFilled();
+            }
+            _validateOrderParams(order);
             _verifySignature(maker, orderHash, signature);
             if (!order.makerTraits.allowMultipleFills()) revert NotDcaOrder();
             if (params.intervalSeconds == 0 || params.totalExecutions == 0) revert InvalidParams();
@@ -389,9 +400,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 makingAmount = _calculateDcaAmount(data, executionsCompleted, storedTotalExecutions);
         if (makingAmount == 0) revert SwapWithZeroAmount();
         amountOut = _executeSwapRoutes(order, params.routes, makingAmount);
+        uint256 validationInput = _feeAdjustedAmount(order, makingAmount);
 
         bool skipValidation = _shouldSkipValidation(order, orderHash);
-        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, makingAmount, amountOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation);
+        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, validationInput, amountOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation);
 
         unchecked {
             data.slot2 = (uint256(block.timestamp) << 128) | uint256(executionsCompleted + 1);
@@ -401,7 +413,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         unchecked {
             uint256 remaining = storedTotalExecutions - (executionsCompleted + 1);
             emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, remaining);
-            if (executionsCompleted + 1 >= storedTotalExecutions) { delete orderData[orderHash]; delete _orderCreator[orderHash]; }
+            if (remaining == 0) {
+                _invalidateOrder(order, orderHash, 0, order.amountIn, maker);
+                delete orderData[orderHash];
+                delete _orderCreator[orderHash];
+            }
         }
     }
 
@@ -412,23 +428,8 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         address maker = order.maker;
         OrderData storage data = orderData[orderHash];
 
-            address keeper;
-        if (!data.exists) {
-            _verifySignature(maker, orderHash, signature);
-            if (!order.makerTraits.isTrailing()) revert NotTrailingOrder();
-            if (params.trailPercent == 0 || params.trailPercent > 10000) revert InvalidTrailPercent();
-            if (params.designatedKeeper == address(0)) revert ZeroAddress();
-
-            unchecked {
-                data.slot1 = uint256(params.trailPercent) << TRAIL_PERCENT_OFFSET;
-            }
-            data.exists = true;
-            _orderCreator[orderHash] = maker;
-            designatedKeeper[orderHash] = params.designatedKeeper;
-            keeper = params.designatedKeeper;
-        } else {
-            keeper = designatedKeeper[orderHash];
-        }
+        if (!data.exists) revert NotInitialized();
+        address keeper = designatedKeeper[orderHash];
 
         uint256 slot1 = data.slot1;
 
@@ -457,10 +458,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (makingAmount == 0) revert SwapWithZeroAmount();
         _invalidateOrder(order, orderHash, order.amountIn, makingAmount, maker);
         amountOut = _executeSwapRoutes(order, params.routes, makingAmount);
+        uint256 validationInput = _feeAdjustedAmount(order, makingAmount);
 
         bool skipValidation = _shouldSkipValidation(order, orderHash);
         uint256 maxSlippage = _effectiveSlippage(order);
-        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, makingAmount, amountOut, maxSlippage, true, skipValidation);
+        OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, validationInput, amountOut, maxSlippage, true, skipValidation);
 
         _finalizeFill(order, orderHash, maker, makingAmount, amountOut, currentPrice);
         delete orderData[orderHash];
@@ -500,9 +502,13 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         }
     }
 
-    function executeTrusted(Order calldata order, bytes calldata signature, address[] calldata targets, bytes[] calldata callDatas) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+    function executeTrusted(Order calldata order, bytes calldata signature, address[] calldata targets, bytes[] calldata callDatas, uint16 keeperFeeBps) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+        if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
+        _currentKeeperFeeBps = keeperFeeBps;
         if (!trustedKeepers[msg.sender]) revert InvalidKeeper();
         if (!order.makerTraits.trustKeeper()) revert TrustedExecutionNotAllowed();
+        if (order.makerTraits.allowMultipleFills()) revert NotDcaOrder();
+        if (order.makerTraits.isTrailing()) revert NotTrailingOrder();
         if (targets.length != callDatas.length) revert LengthMismatch();
 
         bytes32 orderHash = hashOrder(order);
@@ -573,7 +579,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (sum != amountToSwap) revert RouteAmountMismatch();
 
         if (signature.length > 0) {
-            if (permit.token != tokenIn || permit.amount != amountIn) revert InvalidParams();
+            if (permit.permitted.token != tokenIn || permit.permitted.amount != amountIn) revert InvalidParams();
             PERMIT2.permitTransferFrom(
                 permit,
                 IPermit2.SignatureTransferDetails({to: address(this), requestedAmount: amountIn}),
@@ -599,17 +605,6 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         unchecked { amountOut = tokenOut.balanceOf(address(this)) - balBefore; }
         if (amountOut < minAmountOut) revert InsufficientOutput();
 
-        if (directSwapSurplusSplitBps > 0 && expectedAmountOut > 0 && amountOut > expectedAmountOut) {
-            uint256 surplus; uint256 protocolShare;
-            unchecked {
-                surplus = amountOut - expectedAmountOut;
-                protocolShare = (surplus * directSwapSurplusSplitBps) / BPS_DENOMINATOR;
-                amountOut = amountOut - protocolShare;
-            }
-            if (protocolShare > 0) tokenOut.safeTransfer(feeCollector, protocolShare);
-            emit SurplusCaptured(bytes32(0), tokenOut, surplus, protocolShare, surplus - protocolShare);
-        }
-
         tokenOut.safeTransfer(msg.sender, amountOut);
         emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut);
     }
@@ -630,6 +625,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (keeperFeeBps > maxKeeperFeeBps) revert FeeTooHigh();
         _currentKeeperFeeBps = keeperFeeBps;
         if (fillAmount == 0) revert SwapWithZeroAmount();
+        _validateOrderParams(order);
         bytes32 orderHash = hashOrder(order);
         _validateMatchSig(order.maker, orderHash, signature);
         if (order.makerTraits.isExpired()) revert OrderExpired();
@@ -638,7 +634,6 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (fillAmount > remaining) revert MatchAmountTooLarge();
 
         oraclePrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
-        if (oraclePrice == 0) revert OrderNotReady();
         if (order.triggerPrice != 0 && !_isOrderReady(order, oraclePrice)) revert OrderNotReady();
 
         _invalidateOrder(order, orderHash, remaining, fillAmount, order.maker);
@@ -667,7 +662,6 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (totalFill > remaining) revert MatchAmountTooLarge();
 
         oraclePrice = OracleLib.getPriceWithFallback(priceVerifier, fallbackOracles, order.tokenIn, order.tokenOut);
-        if (oraclePrice == 0) revert OrderNotReady();
         if (order.triggerPrice != 0 && !_isOrderReady(order, oraclePrice)) revert OrderNotReady();
 
         _invalidateOrder(order, orderHash, remaining, totalFill, order.maker);
@@ -676,8 +670,9 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
         if (overflowAmount > 0) {
             overflowOut = _executeSwapRoutes(order, overflowRoutes, overflowAmount);
+            uint256 overflowValidation = _feeAdjustedAmount(order, overflowAmount);
             bool skipValidation = _shouldSkipValidation(order, orderHash);
-            OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, overflowAmount, overflowOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation);
+            OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, overflowValidation, overflowOut, _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation);
             _finalizeFill(order, orderHash, order.maker, overflowAmount, overflowOut, oraclePrice);
             emit OrderFilled(orderHash, order.maker, keeperRecipient, overflowAmount, overflowOut, 0);
         }
@@ -716,11 +711,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             }
             emit BitInvalidatorUpdated(msg.sender, makerTraits.nonce() >> 8, inv); 
         }
-        else { 
-            _remainingInvalidator[msg.sender][orderHash] = RemainingInvalidatorLib.fullyFilled(); 
-            emit OrderCancelled(orderHash); 
+        else {
+            _remainingInvalidator[msg.sender][orderHash] = RemainingInvalidatorLib.fullyFilled();
         }
         if (_orderCreator[orderHash] == msg.sender) {
+            emit OrderCancelled(orderHash);
             delete orderData[orderHash];
             delete designatedKeeper[orderHash];
             delete orderPostHook[orderHash];
@@ -758,6 +753,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     function _validateOrderParams(Order calldata order) private view {
         if (order.amountIn < minExecutionValue) revert ExecutionTooSmall();
         if (order.referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
+        if (order.referralFeeBps > 0 && order.referrer == address(0)) revert ZeroAddress();
         if (order.maker == address(0) || order.tokenIn == address(0) || order.tokenOut == address(0)) revert ZeroAddress();
         if (order.tokenIn == order.tokenOut) revert SameToken();
         order.makerTraits.validate();
@@ -788,36 +784,51 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
     function _isOrderReady(Order calldata order, uint256 currentPrice) internal view returns (bool) {
         if (order.triggerPrice == 0) return true;
-            uint256 band = (order.triggerPrice * triggerToleranceBps) / BPS_DENOMINATOR;
+        uint256 band = (order.triggerPrice * triggerToleranceBps) / BPS_DENOMINATOR;
         if (order.makerTraits.isStopLoss()) {
-            return currentPrice <= order.triggerPrice + band;
+            return currentPrice <= order.triggerPrice - band;
         } else {
-            return currentPrice + band >= order.triggerPrice;
+            return currentPrice >= order.triggerPrice + band;
         }
     }
 
     function _calculateDcaAmount(OrderData storage data, uint128 executionsCompleted, uint128 totalExecutions) internal view returns (uint256) {
         uint256 totalAmountIn = data.totalAmountIn;
         uint256 baseAmount;
-        
+
         unchecked {
             baseAmount = totalAmountIn / totalExecutions;
         }
-        unchecked {
-            if (executionsCompleted + 1 == totalExecutions) {
-                return totalAmountIn - (baseAmount * executionsCompleted);
+
+        uint16 flexibilityBps = data.flexibilityBps;
+        uint256 variation;
+        if (flexibilityBps > 0) {
+            unchecked {
+                variation = (baseAmount * flexibilityBps) / BPS_DENOMINATOR;
             }
         }
-        
-        uint16 flexibilityBps = data.flexibilityBps;
-        if (flexibilityBps > 0) { 
-            uint256 variation;
 
+        unchecked {
+            if (executionsCompleted + 1 == totalExecutions) {
+                uint256 alreadyFilled = 0;
+                for (uint128 i = 0; i < executionsCompleted; i++) {
+                    if (flexibilityBps > 0) {
+                        alreadyFilled += i % 2 == 0
+                            ? baseAmount + variation
+                            : (baseAmount > variation ? baseAmount - variation : baseAmount);
+                    } else {
+                        alreadyFilled += baseAmount;
+                    }
+                }
+                return totalAmountIn > alreadyFilled ? totalAmountIn - alreadyFilled : 0;
+            }
+        }
+
+        if (flexibilityBps > 0) {
             unchecked {
-                variation = (baseAmount * flexibilityBps) / BPS_DENOMINATOR; 
-                return executionsCompleted % 2 == 0 
-                    ? baseAmount + variation 
-                    : (baseAmount > variation ? baseAmount - variation : baseAmount); 
+                return executionsCompleted % 2 == 0
+                    ? baseAmount + variation
+                    : (baseAmount > variation ? baseAmount - variation : baseAmount);
             }
         }
         return baseAmount;
@@ -867,34 +878,42 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
     function _finalizeFill(Order calldata order, bytes32 orderHash, address maker, uint256 makingAmount, uint256 amountOut, uint256 oraclePrice) internal {
         uint256 swapAmt = _feeAdjustedAmount(order, makingAmount);
-        (uint256 adjustedAmountOut, uint256 surplusCaptured) = _captureSurplus(order, swapAmt, amountOut, orderHash, oraclePrice);
-        _distributeFees(order, makingAmount, amountOut, adjustedAmountOut);
-        _tryPostHook(orderHash, maker, order.tokenIn, order.tokenOut, makingAmount, amountOut, surplusCaptured);
+        uint256 afterFees = _distributeFees(order, makingAmount, amountOut);
+        (uint256 adjustedAmountOut, uint256 surplusCaptured) = _captureSurplus(order, swapAmt, afterFees, orderHash, oraclePrice);
+        _sendToUser(order, adjustedAmountOut);
+        _tryPostHook(orderHash, maker, order.tokenIn, order.tokenOut, makingAmount, adjustedAmountOut, surplusCaptured);
     }
 
-    function _distributeFees(Order calldata order, uint256 makingAmount, uint256 amountOut, uint256 adjustedAmountOut) internal {
-        uint256 amount = order.makerTraits.takeFeesInTokenIn() ? makingAmount : adjustedAmountOut;
+    function _distributeFees(Order calldata order, uint256 makingAmount, uint256 amountOut) internal returns (uint256 afterFees) {
+        uint256 amount = order.makerTraits.takeFeesInTokenIn() ? makingAmount : amountOut;
 
         uint256 protocolFee;
         uint256 keeperFee;
         uint256 referralFee;
-        uint256 userAmount;
         uint16 kFeeBps = _currentKeeperFeeBps;
 
         unchecked {
             protocolFee = (amount * protocolFeeBps) / BPS_DENOMINATOR;
             keeperFee = (amount * kFeeBps) / BPS_DENOMINATOR;
             referralFee = (amount * order.referralFeeBps) / BPS_DENOMINATOR;
-            userAmount = amount - protocolFee - keeperFee - referralFee;
         }
 
         address feeToken = order.makerTraits.takeFeesInTokenIn() ? order.tokenIn : order.tokenOut;
-        address receiver = order.receiver != address(0) ? order.receiver : order.maker;
 
         if (protocolFee > 0) feeToken.safeTransfer(feeCollector, protocolFee);
         if (keeperFee > 0) feeToken.safeTransfer(msg.sender, keeperFee);
         if (referralFee > 0 && order.referrer != address(0)) feeToken.safeTransfer(order.referrer, referralFee);
-        order.tokenOut.safeTransfer(receiver, order.makerTraits.takeFeesInTokenIn() ? adjustedAmountOut : userAmount);
+
+        if (order.makerTraits.takeFeesInTokenIn()) {
+            afterFees = amountOut;
+        } else {
+            afterFees = amountOut - protocolFee - keeperFee - referralFee;
+        }
+    }
+
+    function _sendToUser(Order calldata order, uint256 amount) internal {
+        address receiver = order.receiver != address(0) ? order.receiver : order.maker;
+        order.tokenOut.safeTransfer(receiver, amount);
     }
 
     function _captureSurplus(Order calldata order, uint256 amountToSwap, uint256 amountOut, bytes32 orderHash, uint256 oraclePrice) internal returns (uint256 adjustedAmountOut, uint256 surplusProtocolShare) {

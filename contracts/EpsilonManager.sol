@@ -19,7 +19,7 @@ interface IEpsilonRouterAdmin {
     function setGlobalKeeper(address keeper, bool status) external;
     function setTrustedKeeper(address keeper, bool status) external;
     function setAuthorizedMatcher(address matcher, bool allowed) external;
-    function setProtocolFee(uint16 feeBps, uint16 keeperFeeBps, address collector) external;
+    function setProtocolFee(uint16 feeBps, address collector) external;
     function setMaxReferralFee(uint16 feeBps) external;
     function setMinExecutionValue(uint256 value) external;
     function setSurplusSplit(uint16 orderSplitBps, uint16 directSwapSplitBps) external;
@@ -138,8 +138,8 @@ contract EpsilonManager is Ownable {
 
     // ============ Fees / surplus ============
 
-    function setProtocolFee(uint16 feeBps, uint16 keeperFeeBps, address collector) external onlyOwner {
-        router.setProtocolFee(feeBps, keeperFeeBps, collector);
+    function setProtocolFee(uint16 feeBps, address collector) external onlyOwner {
+        router.setProtocolFee(feeBps, collector);
     }
 
     function setMaxReferralFee(uint16 feeBps) external onlyOwner {

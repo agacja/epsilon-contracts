@@ -174,18 +174,24 @@ contract EpsilonTWAPOracle is Ownable {
 
         uint160 sqrtPriceX96TWAP = _getSqrtPriceX96TWAP(IUniswapV3Pool(pool));
 
-        uint256 priceX192 = uint256(sqrtPriceX96TWAP) * uint256(sqrtPriceX96TWAP);
-
         (address token0, ) = tokenIn < tokenOut ? (tokenIn, tokenOut) : (tokenOut, tokenIn);
 
         uint8 decimalsIn = IERC20Metadata(tokenIn).decimals();
 
-        if (tokenIn == token0) {
-            // Pool stores token1/token0, multiply by 10^decimalsIn to convert from wei ratio
-            price = FullMath.mulDiv(priceX192, 10 ** decimalsIn, uint256(1) << 192);
+        if (uint256(sqrtPriceX96TWAP) >= (1 << 128)) {
+            uint256 priceX128 = FullMath.mulDiv(uint256(sqrtPriceX96TWAP), uint256(sqrtPriceX96TWAP), 1 << 64);
+            if (tokenIn == token0) {
+                price = FullMath.mulDiv(priceX128, 10 ** decimalsIn, 1 << 128);
+            } else {
+                price = FullMath.mulDiv(1 << 128, 10 ** decimalsIn, priceX128);
+            }
         } else {
-            // Need to invert: pool stores token1/token0 but we want token0/token1
-            price = FullMath.mulDiv(uint256(1) << 192, 10 ** decimalsIn, priceX192);
+            uint256 priceX192 = uint256(sqrtPriceX96TWAP) * uint256(sqrtPriceX96TWAP);
+            if (tokenIn == token0) {
+                price = FullMath.mulDiv(priceX192, 10 ** decimalsIn, uint256(1) << 192);
+            } else {
+                price = FullMath.mulDiv(uint256(1) << 192, 10 ** decimalsIn, priceX192);
+            }
         }
 
         if (price == 0) revert InvalidPrice();
@@ -288,18 +294,21 @@ contract EpsilonTWAPOracle is Ownable {
         return TickMath.getSqrtRatioAtTick(arithmeticMeanTick);
     }
     
-    function _calculateDeviationBps(uint160 price1, uint160 price2) internal pure returns (uint256) {
+    function _calculateDeviationBps(uint160 sqrtPrice1, uint160 sqrtPrice2) internal pure returns (uint256) {
+        uint256 price1 = FullMath.mulDiv(uint256(sqrtPrice1), uint256(sqrtPrice1), 1 << 96);
+        uint256 price2 = FullMath.mulDiv(uint256(sqrtPrice2), uint256(sqrtPrice2), 1 << 96);
+
         uint256 larger;
         uint256 smaller;
-        
+
         if (price1 > price2) {
-            larger = uint256(price1);
-            smaller = uint256(price2);
+            larger = price1;
+            smaller = price2;
         } else {
-            larger = uint256(price2);
-            smaller = uint256(price1);
+            larger = price2;
+            smaller = price1;
         }
-        
+
         return FullMath.mulDiv(larger - smaller, BPS_DENOMINATOR, larger);
     }
     

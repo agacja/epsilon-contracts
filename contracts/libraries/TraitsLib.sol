@@ -107,6 +107,7 @@ library TraitsLib {
     function validate(MakerTraits self) internal pure {
         if (self.useBitInvalidator() && self.allowMultipleFills()) revert InvalidTraitsCombination();
         if (self.isTrailing() && !self.useBitInvalidator()) revert InvalidTraitsCombination();
+        if (self.isStopLoss() && self.maxSlippageBps() > 5000) revert InvalidTraitsCombination();
     }
 
     /* ========== BUILDER FUNCTIONS ========== */
