@@ -148,6 +148,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     // Per-tx keeper fee, set at the start of fillOrder/executeDca/executeTrailing.
     // Transient — cleared after each tx. Avoids threading the param through every internal call.
     uint16 private _currentKeeperFeeBps;
+    address private _currentKeeperRecipient;
 
     uint16 public surplusSplitBps = 5000;
     uint16 public directSwapSurplusSplitBps = 5000;
@@ -233,10 +234,9 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     }
     function _shouldSkipValidation(Order calldata order, bytes32 orderHash) internal view returns (bool) {
         if (!order.makerTraits.trustKeeper()) return false;
-        
+
         address keeper = designatedKeeper[orderHash];
-        // Only skip if trustKeeper is set AND caller is the designated keeper
-        return keeper != address(0) && msg.sender == keeper;
+        return keeper != address(0) && msg.sender == keeper && trustedKeepers[msg.sender];
     }
 
     function registerOrder(Order calldata order, address _designatedKeeper) external returns (bytes32 orderHash) {
@@ -437,7 +437,12 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             if ((slot1 & (uint256(1) << TRAIL_INITIALIZED_BIT)) == 0) revert NotInitialized();
         }
         _checkReentrancy(order, orderHash, maker);
-        if (msg.sender != keeper) revert NotDesignatedKeeper();
+        if (order.makerTraits.trustKeeper()) {
+            if (msg.sender != keeper) revert NotDesignatedKeeper();
+            if (!trustedKeepers[msg.sender]) revert InvalidKeeper();
+        } else {
+            if (!globalKeepers[msg.sender]) revert InvalidKeeper();
+        }
         
         if (order.makerTraits.isExpired()) revert OrderExpired();
         
@@ -491,7 +496,12 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             emit DesignatedKeeperSet(orderHash, initParams.designatedKeeper);
         }
         address keeper = designatedKeeper[orderHash];
-        if (msg.sender != keeper && msg.sender != order.maker) revert Unauthorized();
+        if (order.makerTraits.trustKeeper()) {
+            if (msg.sender != keeper && msg.sender != order.maker) revert Unauthorized();
+            if (msg.sender == keeper && !trustedKeepers[msg.sender]) revert InvalidKeeper();
+        } else {
+            if (!globalKeepers[msg.sender] && msg.sender != order.maker) revert Unauthorized();
+        }
         uint16 tp; bool init; uint128 hwm;
         unchecked { tp = uint16((data.slot1 >> TRAIL_PERCENT_OFFSET) & 0xFFFF); init = (data.slot1 & (uint256(1) << TRAIL_INITIALIZED_BIT)) != 0; hwm = uint128(data.slot1); }
         if (tp == 0) revert NotTrailingStop();
@@ -668,6 +678,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
         ringNet = _matcherDistribute(order.tokenIn, order.maker, recipient, ringAmount, order.referrer, order.referralFeeBps, keeperRecipient);
 
+        _currentKeeperRecipient = keeperRecipient;
         if (overflowAmount > 0) {
             overflowOut = _executeSwapRoutes(order, overflowRoutes, overflowAmount);
             uint256 overflowValidation = _feeAdjustedAmount(order, overflowAmount);
@@ -676,6 +687,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             _finalizeFill(order, orderHash, order.maker, overflowAmount, overflowOut, oraclePrice);
             emit OrderFilled(orderHash, order.maker, keeperRecipient, overflowAmount, overflowOut, 0);
         }
+        _currentKeeperRecipient = address(0);
     }
 
     function _matcherDistribute(
@@ -900,8 +912,9 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
 
         address feeToken = order.makerTraits.takeFeesInTokenIn() ? order.tokenIn : order.tokenOut;
 
+        address keeperAddr = _currentKeeperRecipient != address(0) ? _currentKeeperRecipient : msg.sender;
         if (protocolFee > 0) feeToken.safeTransfer(feeCollector, protocolFee);
-        if (keeperFee > 0) feeToken.safeTransfer(msg.sender, keeperFee);
+        if (keeperFee > 0) feeToken.safeTransfer(keeperAddr, keeperFee);
         if (referralFee > 0 && order.referrer != address(0)) feeToken.safeTransfer(order.referrer, referralFee);
 
         if (order.makerTraits.takeFeesInTokenIn()) {
