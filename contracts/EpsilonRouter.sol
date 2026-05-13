@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.28;
 
 import {EIP712} from "solady/utils/EIP712.sol";
 import {ECDSA} from "solady/utils/ECDSA.sol";
@@ -145,10 +145,8 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     mapping(address => bool) public trustedKeepers;
     mapping(address => bool) public authorizedMatchers;
 
-    // Per-tx keeper fee, set at the start of fillOrder/executeDca/executeTrailing.
-    // Transient — cleared after each tx. Avoids threading the param through every internal call.
-    uint16 private _currentKeeperFeeBps;
-    address private _currentKeeperRecipient;
+    uint16 transient _currentKeeperFeeBps;
+    address transient _currentKeeperRecipient;
 
     uint16 public surplusSplitBps = 5000;
     uint16 public directSwapSurplusSplitBps = 5000;
@@ -687,7 +685,6 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             _finalizeFill(order, orderHash, order.maker, overflowAmount, overflowOut, oraclePrice);
             emit OrderFilled(orderHash, order.maker, keeperRecipient, overflowAmount, overflowOut, 0);
         }
-        _currentKeeperRecipient = address(0);
     }
 
     function _matcherDistribute(

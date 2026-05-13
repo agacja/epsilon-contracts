@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.28;
 
 import {TraitsLib, MakerTraits} from "./libraries/TraitsLib.sol";
 import {Order} from "./OrderTypes.sol";
@@ -213,31 +213,36 @@ contract EpsilonMatcher is ProxyConnector {
         uint256[] calldata matchAmounts,
         uint16 keeperFeeBps
     ) private {
-        bytes32 sellHash = ROUTER.hashOrder(sellOrder);
-        address sellRecv = sellOrder.receiver != address(0) ? sellOrder.receiver : sellOrder.maker;
-        uint256 sellDec = 10 ** IERC20Metadata(sellOrder.tokenIn).decimals();
-
         for (uint256 i; i < buyOrders.length;) {
-            uint256 amtA = matchAmounts[i];
-            if (amtA == 0) revert SwapWithZeroAmount();
-
-            Order calldata buy = buyOrders[i];
-            if (sellOrder.tokenIn != buy.tokenOut || sellOrder.tokenOut != buy.tokenIn) revert OrdersNotOpposite();
-
-            address buyRecv = buy.receiver != address(0) ? buy.receiver : buy.maker;
-
-            (uint256 sellNet, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, amtA, buyRecv, msg.sender, keeperFeeBps);
-            _checkMatchSlippage(sellNet, amtA, sellOrder.makerTraits.maxSlippageBps(), keeperFeeBps);
-
-            uint256 amtB = (amtA * oraclePrice) / sellDec;
-            if (amtB == 0) revert InvalidAmount();
-
-            (uint256 buyNet,) = _callMatcherPullLeg(buy, buySigs[i], amtB, sellRecv, msg.sender, keeperFeeBps);
-            _checkMatchSlippage(buyNet, amtB, buy.makerTraits.maxSlippageBps(), keeperFeeBps);
-
-            emit OrdersMatched(sellHash, ROUTER.hashOrder(buy), msg.sender, amtA, amtB, oraclePrice);
+            _batchMatchLeg(sellOrder, sellSig, buyOrders[i], buySigs[i], matchAmounts[i], keeperFeeBps);
             unchecked { ++i; }
         }
+    }
+
+    function _batchMatchLeg(
+        Order calldata sellOrder,
+        bytes calldata sellSig,
+        Order calldata buy,
+        bytes calldata buySig,
+        uint256 amtA,
+        uint16 keeperFeeBps
+    ) private {
+        if (amtA == 0) revert SwapWithZeroAmount();
+        if (sellOrder.tokenIn != buy.tokenOut || sellOrder.tokenOut != buy.tokenIn) revert OrdersNotOpposite();
+
+        address buyRecv = buy.receiver != address(0) ? buy.receiver : buy.maker;
+        address sellRecv = sellOrder.receiver != address(0) ? sellOrder.receiver : sellOrder.maker;
+
+        (uint256 sellNet, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, amtA, buyRecv, msg.sender, keeperFeeBps);
+        _checkMatchSlippage(sellNet, amtA, sellOrder.makerTraits.maxSlippageBps(), keeperFeeBps);
+
+        uint256 amtB = (amtA * oraclePrice) / (10 ** IERC20Metadata(sellOrder.tokenIn).decimals());
+        if (amtB == 0) revert InvalidAmount();
+
+        (uint256 buyNet,) = _callMatcherPullLeg(buy, buySig, amtB, sellRecv, msg.sender, keeperFeeBps);
+        _checkMatchSlippage(buyNet, amtB, buy.makerTraits.maxSlippageBps(), keeperFeeBps);
+
+        emit OrdersMatched(ROUTER.hashOrder(sellOrder), ROUTER.hashOrder(buy), msg.sender, amtA, amtB, oraclePrice);
     }
 
     /// @notice Match N orders forming a ring: orders[i].tokenOut == orders[i+1].tokenIn, last wraps

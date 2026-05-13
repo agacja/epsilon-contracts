@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity 0.8.24;
+pragma solidity 0.8.28;
 
 import {Ownable} from "solady/auth/Ownable.sol";
 import {TickMath} from "v3-core/libraries/TickMath.sol";
