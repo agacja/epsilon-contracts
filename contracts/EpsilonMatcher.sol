@@ -84,7 +84,6 @@ contract EpsilonMatcher is ProxyConnector {
     error RingNotClosed();
     error RingPriceUnfair();
     error InvalidAmount();
-    error SlippageExceeded();
     error DuplicateOrder();
 
     modifier onlyKeeper() {
@@ -119,13 +118,6 @@ contract EpsilonMatcher is ProxyConnector {
             emit OrdersMatched(hashes[i], hashes[next], msg.sender, amounts[i], amounts[next], 0);
             unchecked { ++i; }
         }
-    }
-
-    function _checkMatchSlippage(uint256 netReceived, uint256 grossAmount, uint256 makerSlippage, uint16 keeperFeeBps) private view {
-        if (makerSlippage == 0) makerSlippage = keeperFeeBps + ROUTER.matchingFeeBps();
-        uint256 minAcceptable;
-        unchecked { minAcceptable = (grossAmount * (BPS_DENOMINATOR - makerSlippage)) / BPS_DENOMINATOR; }
-        if (netReceived < minAcceptable) revert SlippageExceeded();
     }
 
     function _callMatcherPullLeg(
@@ -178,14 +170,12 @@ contract EpsilonMatcher is ProxyConnector {
         address buyRecv = buyOrder.receiver != address(0) ? buyOrder.receiver : buyOrder.maker;
         address sellRecv = sellOrder.receiver != address(0) ? sellOrder.receiver : sellOrder.maker;
 
-        (uint256 sellNet, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, matchAmountA, buyRecv, msg.sender, keeperFeeBps);
-        _checkMatchSlippage(sellNet, matchAmountA, sellOrder.makerTraits.maxSlippageBps(), keeperFeeBps);
+        (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, matchAmountA, buyRecv, msg.sender, keeperFeeBps);
 
         amountB = (matchAmountA * oraclePrice) / (10 ** IERC20Metadata(sellOrder.tokenIn).decimals());
         if (amountB == 0) revert InvalidAmount();
 
-        (uint256 buyNet,) = _callMatcherPullLeg(buyOrder, buySig, amountB, sellRecv, msg.sender, keeperFeeBps);
-        _checkMatchSlippage(buyNet, amountB, buyOrder.makerTraits.maxSlippageBps(), keeperFeeBps);
+        _callMatcherPullLeg(buyOrder, buySig, amountB, sellRecv, msg.sender, keeperFeeBps);
 
         emit OrdersMatched(ROUTER.hashOrder(sellOrder), ROUTER.hashOrder(buyOrder), msg.sender, matchAmountA, amountB, oraclePrice);
     }
@@ -233,14 +223,12 @@ contract EpsilonMatcher is ProxyConnector {
         address buyRecv = buy.receiver != address(0) ? buy.receiver : buy.maker;
         address sellRecv = sellOrder.receiver != address(0) ? sellOrder.receiver : sellOrder.maker;
 
-        (uint256 sellNet, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, amtA, buyRecv, msg.sender, keeperFeeBps);
-        _checkMatchSlippage(sellNet, amtA, sellOrder.makerTraits.maxSlippageBps(), keeperFeeBps);
+        (, uint256 oraclePrice) = _callMatcherPullLeg(sellOrder, sellSig, amtA, buyRecv, msg.sender, keeperFeeBps);
 
         uint256 amtB = (amtA * oraclePrice) / (10 ** IERC20Metadata(sellOrder.tokenIn).decimals());
         if (amtB == 0) revert InvalidAmount();
 
-        (uint256 buyNet,) = _callMatcherPullLeg(buy, buySig, amtB, sellRecv, msg.sender, keeperFeeBps);
-        _checkMatchSlippage(buyNet, amtB, buy.makerTraits.maxSlippageBps(), keeperFeeBps);
+        _callMatcherPullLeg(buy, buySig, amtB, sellRecv, msg.sender, keeperFeeBps);
 
         emit OrdersMatched(ROUTER.hashOrder(sellOrder), ROUTER.hashOrder(buy), msg.sender, amtA, amtB, oraclePrice);
     }

@@ -36,7 +36,7 @@ interface IERC20Metadata {
 }
 
 interface IPostExecutionHook {
-    function postExecutionHook(bytes32 orderHash, address maker, address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, uint256 surplusCaptured) external;
+    function postExecutionHook(bytes32 orderHash, address maker, address tokenIn, address tokenOut, uint256 amountIn, uint256 grossAmountOut, uint256 netAmountOut, uint256 surplusCaptured) external;
 }
 
 contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
@@ -136,7 +136,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     uint16 public protocolFeeBps = 10;
     uint16 public maxKeeperFeeBps = 500;  // 5% cap — keeper cannot pass more than this
     uint16 public maxReferralFeeBps = 100;
-    uint256 public minExecutionValue = 100e6;
+    uint256 public minExecutionValue = 1e18; // $1 equivalent, normalized to 18 decimals
 
     bool private _paused;
 
@@ -760,7 +760,8 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     }
 
     function _validateOrderParams(Order calldata order) private view {
-        if (order.amountIn < minExecutionValue) revert ExecutionTooSmall();
+        uint256 normalizedAmount = order.amountIn * (10 ** (18 - IERC20Metadata(order.tokenIn).decimals()));
+        if (normalizedAmount < minExecutionValue) revert ExecutionTooSmall();
         if (order.referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
         if (order.referralFeeBps > 0 && order.referrer == address(0)) revert ZeroAddress();
         if (order.maker == address(0) || order.tokenIn == address(0) || order.tokenOut == address(0)) revert ZeroAddress();
@@ -795,9 +796,9 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (order.triggerPrice == 0) return true;
         uint256 band = (order.triggerPrice * triggerToleranceBps) / BPS_DENOMINATOR;
         if (order.makerTraits.isStopLoss()) {
-            return currentPrice <= order.triggerPrice - band;
+            return currentPrice <= order.triggerPrice + band;
         } else {
-            return currentPrice >= order.triggerPrice + band;
+            return currentPrice + band >= order.triggerPrice;
         }
     }
 
@@ -890,7 +891,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 afterFees = _distributeFees(order, makingAmount, amountOut);
         (uint256 adjustedAmountOut, uint256 surplusCaptured) = _captureSurplus(order, swapAmt, afterFees, orderHash, oraclePrice);
         _sendToUser(order, adjustedAmountOut);
-        _tryPostHook(orderHash, maker, order.tokenIn, order.tokenOut, makingAmount, adjustedAmountOut, surplusCaptured);
+        _tryPostHook(orderHash, maker, order.tokenIn, order.tokenOut, makingAmount, amountOut, adjustedAmountOut, surplusCaptured);
     }
 
     function _distributeFees(Order calldata order, uint256 makingAmount, uint256 amountOut) internal returns (uint256 afterFees) {
@@ -957,10 +958,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         else if (!orderData[hash].exists) revert BadSignature();
     }
 
-    function _tryPostHook(bytes32 orderHash, address maker, address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, uint256 surplusCaptured) internal {
+    function _tryPostHook(bytes32 orderHash, address maker, address tokenIn, address tokenOut, uint256 amountIn, uint256 grossAmountOut, uint256 netAmountOut, uint256 surplusCaptured) internal {
         address hook = orderPostHook[orderHash];
         if (hook == address(0)) return;
-        try IPostExecutionHook(hook).postExecutionHook{gas: postHookGasLimit}(orderHash, maker, tokenIn, tokenOut, amountIn, amountOut, surplusCaptured) {
+        try IPostExecutionHook(hook).postExecutionHook{gas: postHookGasLimit}(orderHash, maker, tokenIn, tokenOut, amountIn, grossAmountOut, netAmountOut, surplusCaptured) {
             emit PostHookExecuted(orderHash, hook, true);
         } catch {
             emit PostHookExecuted(orderHash, hook, false);
