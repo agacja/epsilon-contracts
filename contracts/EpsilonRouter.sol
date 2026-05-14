@@ -136,7 +136,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     uint16 public protocolFeeBps = 10;
     uint16 public maxKeeperFeeBps = 500;  // 5% cap — keeper cannot pass more than this
     uint16 public maxReferralFeeBps = 100;
-    uint256 public minExecutionValue = 1e18; // $1 equivalent, normalized to 18 decimals
+    uint256 public minExecutionValue = 1e18; // ~$1 equivalent, normalized to 18 decimals
 
     bool private _paused;
 
