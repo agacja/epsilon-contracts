@@ -4,7 +4,10 @@ pragma solidity 0.8.28;
 import {EIP712} from "solady/utils/EIP712.sol";
 import {ECDSA} from "solady/utils/ECDSA.sol";
 import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
-import {ReentrancyGuard} from "solady/utils/ReentrancyGuard.sol";
+// TSTORE-based reentrancy guard (EIP-1153). ~5K gas saved per nonReentrant call
+// vs SSTORE variant. Identical API + same security guarantee. Base supports
+// TSTORE since the Cancun fork.
+import {ReentrancyGuardTransient as ReentrancyGuard} from "solady/utils/ReentrancyGuardTransient.sol";
 import {Ownable} from "solady/auth/Ownable.sol";
 import {InvalidationLib} from "./libraries/InvalidationLib.sol";
 import {RemainingInvalidatorLib, RemainingInvalidator} from "./libraries/RemainingInvalidatorLib.sol";

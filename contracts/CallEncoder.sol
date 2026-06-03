@@ -77,6 +77,35 @@ contract CallEncoder {
         );
     }
 
+    /* ========== UNISWAP V3 MULTI-HOP (SwapRouter02 exactInput) ==========
+     * Multi-hop swap through an intermediate token (e.g. USDC → WETH → BRETT).
+     * The `path` is bytes-packed: [tokenIn][fee0][intermediate][fee1][tokenOut]
+     * (20+3+20+3+20 = 66 bytes for a 2-hop path). Use encodeUniV3Path to build.
+     *
+     * Used by the quoter when no direct (single-pool) quote exists — e.g.
+     * memecoin/stablecoin pairs where liquidity only lives via WETH.
+     */
+    struct ExactInputParams {
+        bytes path;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+    }
+
+    function encodeUniV3MultiHopSwap(
+        address router,
+        bytes calldata path,
+        address recipient,
+        uint256 amountIn,
+        uint256 amountOutMinimum
+    ) external pure returns (address target, bytes memory callData) {
+        target = router;
+        callData = abi.encodeWithSignature(
+            "exactInput((bytes,address,uint256,uint256))",
+            ExactInputParams(path, recipient, amountIn, amountOutMinimum)
+        );
+    }
+
     /* ========== UNISWAP V2 ========== */
     function encodeUniswapV2Swap(
         address router,

@@ -13,6 +13,15 @@ interface IEpsilonTWAPOracle {
     function validateSpotVsTWAP(address tokenIn, address tokenOut) external view;
 }
 
+/// @dev derive a price for a pair that
+///      has no direct oracle by composing two oracle reads via a registered
+///      intermediate (WETH/USDC). Optional dependency — verifier falls back
+///      to its existing behavior when this isn't wired up.
+interface IEpsilonOracleComposer {
+    function getDerivedPrice(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate);
+    function derivedPriceSlippageBpsBonus() external view returns (uint16);
+}
+
 contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     
     uint256 private constant BPS_DENOMINATOR = 10000;
@@ -21,7 +30,14 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     
     /// @notice TWAP oracle for fallback
     IEpsilonTWAPOracle public twapOracle;
-    
+
+    /// @notice Optional on-chain composition adapter.
+    ///         When set, pairs without a direct oracle path can still be priced
+    ///         by composing through a registered intermediate (e.g. WETH, USDC).
+    ///         When zero, verifier falls back to its existing behavior
+    ///         (validateSwapOutput silently passes, getRedstonePrice reverts).
+    IEpsilonOracleComposer public oracleComposer;
+
     /// @notice Redstone feed IDs per token
     mapping(address => bytes32) public redstoneFeedIds;
     
@@ -32,18 +48,19 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     uint16 public maxSlippageBps = 300;
     uint32 public maxPriceStaleness = 120;
     
-    // Pending validation context
-    address public pendingTokenIn;
-    address public pendingTokenOut;
-    uint256 public pendingAmountIn;
-    uint256 public pendingAmountOut;
-    uint256 public pendingMaxSlippageOverride;
-    bool public pendingIsStopLoss;
-    bool public pendingSkipValidation;
+ 
+    address public transient pendingTokenIn;
+    address public transient pendingTokenOut;
+    uint256 public transient pendingAmountIn;
+    uint256 public transient pendingAmountOut;
+    uint256 public transient pendingMaxSlippageOverride;
+    bool public transient pendingIsStopLoss;
+    bool public transient pendingSkipValidation;
     
     // ============ EVENTS ============
     event RouterSet(address indexed router);
     event TWAPOracleSet(address indexed oracle);
+    event OracleComposerSet(address indexed composer);
     event FeedIdSet(address indexed token, bytes32 feedId);
     event MaxSlippageSet(uint16 bps);
     event MaxPriceStalenessSet(uint32 seconds_);
@@ -83,6 +100,13 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     function setTWAPOracle(address _twapOracle) external onlyOwner {
         twapOracle = IEpsilonTWAPOracle(_twapOracle);
         emit TWAPOracleSet(_twapOracle);
+    }
+
+    /// @notice Wire in an on-chain composition adapter. Setting to address(0)
+    ///         disables composition (verifier behaves exactly as before).
+    function setOracleComposer(address _composer) external onlyOwner {
+        oracleComposer = IEpsilonOracleComposer(_composer);
+        emit OracleComposerSet(_composer);
     }
     
     function setRedstoneFeedId(address token, bytes32 feedId) external onlyOwner {
@@ -199,19 +223,35 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     
     // ============ PRICE FUNCTIONS ============
 
-    function getRedstonePrice() external view returns (uint256 price) {
-        address tokenIn = pendingTokenIn;
-        address tokenOut = pendingTokenOut;
-        
+    /// @dev Central oracle dispatch. Tries direct (Redstone / TWAP) first;
+    ///      falls back to composition through the OracleComposer when wired up.
+    /// @return price tokenOut per 1 tokenIn (in tokenOut's smallest unit). 0 if no path.
+    /// @return direct True if direct path; false if composed via intermediate.
+    /// @return intermediate Token used by composition (address(0) when direct).
+    function _resolvePrice(address tokenIn, address tokenOut)
+        internal
+        view
+        returns (uint256 price, bool direct, address intermediate)
+    {
         (bool useRedstone, bool useTWAP) = _selectOracle(tokenIn, tokenOut);
-        
+
         if (useRedstone) {
-            return _getRedstonePriceInternal(tokenIn, tokenOut);
-        } else if (useTWAP) {
-            return twapOracle.getTWAPPrice(tokenIn, tokenOut);
-        } else {
-            revert NoOracleAvailable();
+            return (_getRedstonePriceInternal(tokenIn, tokenOut), true, address(0));
         }
+        if (useTWAP) {
+            return (twapOracle.getTWAPPrice(tokenIn, tokenOut), true, address(0));
+        }
+        // Composition fallback (Aave/Morpho-style).
+        if (address(oracleComposer) != address(0)) {
+            (price, intermediate) = oracleComposer.getDerivedPrice(tokenIn, tokenOut);
+            if (price > 0) return (price, false, intermediate);
+        }
+        return (0, false, address(0));
+    }
+
+    function getRedstonePrice() external view returns (uint256 price) {
+        (price, , ) = _resolvePrice(pendingTokenIn, pendingTokenOut);
+        if (price == 0) revert NoOracleAvailable();
     }
     
     function _getRedstonePriceInternal(address tokenIn, address tokenOut) internal view returns (uint256 price) {
@@ -246,31 +286,51 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
         if (pendingSkipValidation) {
             return;
         }
-        
+
         address tokenIn = pendingTokenIn;
         address tokenOut = pendingTokenOut;
         uint256 amountIn = pendingAmountIn;
         uint256 amountOut = pendingAmountOut;
         uint256 maxSlippageOverride = pendingMaxSlippageOverride;
         bool isStopLoss = pendingIsStopLoss;
-        
-        (bool useRedstone, bool useTWAP) = _selectOracle(tokenIn, tokenOut);
-        
-        // No oracle configured - skip validation
-        if (!useRedstone && !useTWAP) {
-            return;
-        }
-        
+
         uint256 maxSlippage = maxSlippageOverride > 0 ? maxSlippageOverride : maxSlippageBps;
         if (isStopLoss) maxSlippage = maxSlippage * 2;
-        
+
+        (bool useRedstone, bool useTWAP) = _selectOracle(tokenIn, tokenOut);
+
         if (useTWAP) {
-            // Use TWAP oracle for validation
             twapOracle.validateSwapOutput(tokenIn, tokenOut, amountIn, amountOut, maxSlippage);
-        } else {
-            // Use Redstone for validation
-            _validateWithRedstone(tokenIn, tokenOut, amountIn, amountOut, maxSlippage);
+            return;
         }
+        if (useRedstone) {
+            _validateWithRedstone(tokenIn, tokenOut, amountIn, amountOut, maxSlippage);
+            return;
+        }
+
+        // No direct oracle — try composition fallback.
+        if (address(oracleComposer) != address(0)) {
+            (uint256 derivedPrice, ) = oracleComposer.getDerivedPrice(tokenIn, tokenOut);
+            if (derivedPrice > 0) {
+                // Add extra slippage tolerance to compensate for compound oracle
+                // error across two hops. Composition is mathematically the
+                // product of two independent oracle reads, so noise compounds.
+                uint16 bonus = oracleComposer.derivedPriceSlippageBpsBonus();
+                uint256 effectiveSlippage = maxSlippage + bonus;
+                if (effectiveSlippage > BPS_DENOMINATOR) effectiveSlippage = BPS_DENOMINATOR;
+
+                uint256 unitIn = 10 ** IERC20Metadata(tokenIn).decimals();
+                uint256 expectedOut = FullMath.mulDiv(amountIn, derivedPrice, unitIn);
+                uint256 minAcceptable = FullMath.mulDiv(expectedOut, BPS_DENOMINATOR - effectiveSlippage, BPS_DENOMINATOR);
+                if (amountOut < minAcceptable) revert SlippageTooHigh();
+                return;
+            }
+        }
+
+        // Existing behavior: no oracle path at all → silently skip validation.
+        // Front door is gated by preflight check + checkTriggerPrice; this
+        // matches V1's policy of fail-open when no oracle is configured.
+        return;
     }
     
     function _validateWithRedstone(
@@ -356,25 +416,39 @@ contract EpsilonPriceVerifier is PrimaryProdDataServiceConsumerBase, Ownable {
     
     function checkTriggerPrice(uint256 triggerPrice) external view returns (bool triggered) {
         if (triggerPrice == 0) return true;
-        
+
         address tokenIn = pendingTokenIn;
         address tokenOut = pendingTokenOut;
         bool isStopLoss = pendingIsStopLoss;
-        
-        (bool useRedstone, bool useTWAP) = _selectOracle(tokenIn, tokenOut);
-        
-        // No oracle - allow execution
-        if (!useRedstone && !useTWAP) return true;
-        
-        uint256 currentPrice;
-        if (useTWAP) {
-            currentPrice = twapOracle.getTWAPPrice(tokenIn, tokenOut);
-        } else {
-            currentPrice = _getRedstonePriceInternal(tokenIn, tokenOut);
-        }
-        
-        if (currentPrice == 0) return false;
-        
+
+        (uint256 currentPrice, , ) = _resolvePrice(tokenIn, tokenOut);
+
+        // No oracle path at all — preserve V1 behavior of allowing execution.
+        // The preflight in the indexer is the front-door gate for this case.
+        if (currentPrice == 0) return true;
+
         triggered = isStopLoss ? currentPrice <= triggerPrice : currentPrice >= triggerPrice;
+    }
+
+    // ============ VIEW HELPER FOR ORACLE COMPOSITION ============
+
+    /// @notice Tells callers (off-chain indexer / frontend) whether a pair is
+    ///         pricable, and through which path. Used by the preflight gate
+    ///         to decide whether to accept a new order.
+    /// @return source 0=none, 1=Redstone direct, 2=TWAP direct, 3=composed
+    /// @return intermediate When composed, the token used. Otherwise address(0).
+    function getOracleSource(address tokenIn, address tokenOut)
+        external
+        view
+        returns (uint8 source, address intermediate)
+    {
+        (bool useRedstone, bool useTWAP) = _selectOracle(tokenIn, tokenOut);
+        if (useRedstone) return (1, address(0));
+        if (useTWAP) return (2, address(0));
+        if (address(oracleComposer) != address(0)) {
+            (uint256 p, address inter) = oracleComposer.getDerivedPrice(tokenIn, tokenOut);
+            if (p > 0) return (3, inter);
+        }
+        return (0, address(0));
     }
 }
