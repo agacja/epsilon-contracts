@@ -4,9 +4,6 @@ pragma solidity 0.8.28;
 import {EIP712} from "solady/utils/EIP712.sol";
 import {ECDSA} from "solady/utils/ECDSA.sol";
 import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
-// TSTORE-based reentrancy guard (EIP-1153). ~5K gas saved per nonReentrant call
-// vs SSTORE variant. Identical API + same security guarantee. Base supports
-// TSTORE since the Cancun fork.
 import {ReentrancyGuardTransient as ReentrancyGuard} from "solady/utils/ReentrancyGuardTransient.sol";
 import {Ownable} from "solady/auth/Ownable.sol";
 import {InvalidationLib} from "./libraries/InvalidationLib.sol";
@@ -17,6 +14,14 @@ import {Order} from "./OrderTypes.sol";
 
 interface IERC1271 {
     function isValidSignature(bytes32 hash, bytes memory signature) external view returns (bytes4 magicValue);
+}
+
+/// @dev Minimal WETH9 interface.
+interface IWETH {
+    function deposit() external payable;
+    function withdraw(uint256 amount) external;
+    function transfer(address to, uint256 amount) external returns (bool);
+    function balanceOf(address) external view returns (uint256);
 }
 
 interface IPermit2 {
@@ -78,6 +83,9 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     error ContractPaused();
     error AlreadyRegistered();
     error NotDesignatedKeeper();
+    error ETHTransferFailed();
+    error OnlyWethReceiver();
+    error InvalidMsgValue();
     error TrustedExecutionNotAllowed();
     error InsufficientOutput();
     error SurplusSplitTooHigh();
@@ -208,11 +216,23 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         _;
     }
 
-    constructor(address _feeCollector, address _permit2, address _priceVerifier) {
+    /// @notice Canonical wrapped-native token. Used for native-ETH input on
+    /// swap() and for the unwrap-on-output path. Immutable; passing zero
+    /// permanently disables both ETH paths.
+    IWETH public immutable WETH;
+
+    constructor(address _feeCollector, address _permit2, address _priceVerifier, address _weth) {
         _initializeOwner(msg.sender);
         feeCollector = _feeCollector;
         PERMIT2 = IPermit2(_permit2);
         priceVerifier = _priceVerifier;
+        WETH = IWETH(_weth);
+    }
+
+    /// @notice Accept native ETH only when WETH.withdraw forwards it back to
+    /// the router. Any other sender is rejected.
+    receive() external payable {
+        if (msg.sender != address(WETH)) revert OnlyWethReceiver();
     }
 
     function _domainNameAndVersion() internal pure override returns (string memory name, string memory version) {
@@ -570,10 +590,11 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 amountIn,
         uint256 expectedAmountOut,
         uint256 minAmountOut,
+        bool unwrapOut,
         SwapRoutes calldata routes,
         IPermit2.PermitTransferFrom calldata permit,
         bytes calldata signature
-    ) external nonReentrant whenNotPaused returns (uint256 amountOut) {
+    ) external payable nonReentrant whenNotPaused returns (uint256 amountOut) {
         if (amountIn == 0) revert SwapWithZeroAmount();
         uint256 n = routes.targets.length;
         if (n == 0) revert EmptyRoutes();
@@ -589,7 +610,18 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         }
         if (sum != amountToSwap) revert RouteAmountMismatch();
 
-        if (signature.length > 0) {
+        if (msg.value > 0) {
+            if (tokenIn != address(WETH)) revert InvalidMsgValue();
+            if (msg.value < amountIn) revert InvalidMsgValue();
+            if (msg.value > amountIn) {
+                unchecked {
+                 
+                    (bool ok, ) = msg.sender.call{value: msg.value - amountIn}("");
+                    if (!ok) revert ETHTransferFailed();
+                }
+            }
+            WETH.deposit{value: amountIn}();
+        } else if (signature.length > 0) {
             if (permit.permitted.token != tokenIn || permit.permitted.amount != amountIn) revert InvalidParams();
             PERMIT2.permitTransferFrom(
                 permit,
@@ -616,7 +648,13 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         unchecked { amountOut = tokenOut.balanceOf(address(this)) - balBefore; }
         if (amountOut < minAmountOut) revert InsufficientOutput();
 
-        tokenOut.safeTransfer(msg.sender, amountOut);
+        if (unwrapOut && tokenOut == address(WETH)) {
+            WETH.withdraw(amountOut);
+            (bool ok, ) = msg.sender.call{value: amountOut}("");
+            if (!ok) revert ETHTransferFailed();
+        } else {
+            tokenOut.safeTransfer(msg.sender, amountOut);
+        }
         emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut);
     }
 
@@ -925,9 +963,18 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         }
     }
 
+    /// @notice Pay the order's proceeds to the receiver. If tokenOut is WETH
+    /// and the maker requested unwrap, withdraw to native ETH and forward;
+    /// otherwise transfer the ERC20.
     function _sendToUser(Order calldata order, uint256 amount) internal {
         address receiver = order.receiver != address(0) ? order.receiver : order.maker;
-        order.tokenOut.safeTransfer(receiver, amount);
+        if (order.tokenOut == address(WETH) && order.makerTraits.unwrapWeth()) {
+            WETH.withdraw(amount);
+            (bool ok, ) = receiver.call{value: amount}("");
+            if (!ok) revert ETHTransferFailed();
+        } else {
+            order.tokenOut.safeTransfer(receiver, amount);
+        }
     }
 
     function _captureSurplus(Order calldata order, uint256 amountToSwap, uint256 amountOut, bytes32 orderHash, uint256 oraclePrice) internal returns (uint256 adjustedAmountOut, uint256 surplusProtocolShare) {

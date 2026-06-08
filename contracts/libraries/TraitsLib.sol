@@ -20,7 +20,8 @@ pragma solidity 0.8.28;
  *   Bit 229: takeFeesInTokenIn        - Take fees in input token (default: fees in output)
  *   Bit 230: surplusEnabled           - Enable surplus capture (positive slippage sharing)
  *   Bit 231: hasPostHook              - Order has a post-execution hook
- *   Bits 232-255: Reserved for future use
+ *   Bit 232: unwrapWeth               - Unwrap WETH output to native ETH before paying receiver
+ *   Bits 233-255: Reserved for future use
  */
 
 type MakerTraits is uint256;
@@ -48,6 +49,7 @@ library TraitsLib {
     uint256 private constant FLAG_TAKE_FEES_IN_INPUT = 1 << 229;
     uint256 private constant FLAG_SURPLUS_ENABLED = 1 << 230;
     uint256 private constant FLAG_HAS_POST_HOOK = 1 << 231;
+    uint256 private constant FLAG_UNWRAP_WETH = 1 << 232;
 
     /* ========== GETTERS ========== */
 
@@ -95,6 +97,12 @@ library TraitsLib {
 
     function hasPostHook(MakerTraits self) internal pure returns (bool) {
         return MakerTraits.unwrap(self) & FLAG_HAS_POST_HOOK != 0;
+    }
+
+    /// @notice If set, the router unwraps WETH proceeds to native ETH before
+    /// delivering to the receiver. Only meaningful when order.tokenOut == WETH.
+    function unwrapWeth(MakerTraits self) internal pure returns (bool) {
+        return MakerTraits.unwrap(self) & FLAG_UNWRAP_WETH != 0;
     }
 
     /* ========== VALIDATION ========== */
@@ -214,7 +222,8 @@ library TraitsLib {
         bool _trustKeeper,
         bool _takeFeesInTokenIn,
         bool _surplusEnabled,
-        bool _hasPostHook
+        bool _hasPostHook,
+        bool _unwrapWeth
     ) internal pure returns (MakerTraits) {
         uint256 packed = (_nonce & NONCE_MASK) << NONCE_OFFSET
             | (_deadline & DEADLINE_MASK) << DEADLINE_OFFSET
@@ -228,6 +237,7 @@ library TraitsLib {
         if (_takeFeesInTokenIn) packed |= FLAG_TAKE_FEES_IN_INPUT;
         if (_surplusEnabled) packed |= FLAG_SURPLUS_ENABLED;
         if (_hasPostHook) packed |= FLAG_HAS_POST_HOOK;
+        if (_unwrapWeth) packed |= FLAG_UNWRAP_WETH;
 
         return MakerTraits.wrap(packed);
     }
