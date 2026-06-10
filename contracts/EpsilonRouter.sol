@@ -159,15 +159,14 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     uint16 transient _currentKeeperFeeBps;
     address transient _currentKeeperRecipient;
 
-    uint16 public surplusSplitBps = 5000;
-    uint16 public directSwapSurplusSplitBps = 5000;
+    uint16 internal surplusSplitBps = 5000;
     bool public globalSurplusEnabled;
     mapping(bytes32 => address) public orderPostHook;
     uint16 public matchingFeeBps = 5;
 
     uint256 public postHookGasLimit = 500_000;
     uint16 public triggerToleranceBps = 30;
-    mapping(bytes32 => uint16) public pairDefaultSlippageBps;
+    mapping(bytes32 => uint16) internal pairDefaultSlippageBps;
     uint16 public globalDefaultSlippageBps = 300;
 
     bytes32 private constant ORDER_TYPEHASH = keccak256("Order(uint256 salt,address maker,address receiver,address tokenIn,address tokenOut,uint256 amountIn,uint256 triggerPrice,uint256 makerTraits,address referrer,uint16 referralFeeBps)");
@@ -574,7 +573,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         uint256 maxSlippage = _effectiveSlippage(order);
 
         if (order.triggerPrice > 0) {
-            uint256 expectedOut = (amountToSwap * order.triggerPrice) / (10 ** IERC20Metadata(order.tokenIn).decimals());
+            uint256 expectedOut = (amountToSwap * order.triggerPrice) / (10 ** _decimalsOf(order.tokenIn));
             uint256 minOutput = (expectedOut * (BPS_DENOMINATOR - maxSlippage)) / BPS_DENOMINATOR;
             if (amountOut < minOutput) revert InsufficientOutput();
         }
@@ -614,11 +613,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
             if (tokenIn != address(WETH)) revert InvalidMsgValue();
             if (msg.value < amountIn) revert InvalidMsgValue();
             if (msg.value > amountIn) {
-                unchecked {
-                 
-                    (bool ok, ) = msg.sender.call{value: msg.value - amountIn}("");
-                    if (!ok) revert ETHTransferFailed();
-                }
+                unchecked { _sendETH(msg.sender, msg.value - amountIn); }
             }
             WETH.deposit{value: amountIn}();
         } else if (signature.length > 0) {
@@ -649,9 +644,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if (amountOut < minAmountOut) revert InsufficientOutput();
 
         if (unwrapOut && tokenOut == address(WETH)) {
-            WETH.withdraw(amountOut);
-            (bool ok, ) = msg.sender.call{value: amountOut}("");
-            if (!ok) revert ETHTransferFailed();
+            _unwrapAndSendETH(msg.sender, amountOut);
         } else {
             tokenOut.safeTransfer(msg.sender, amountOut);
         }
@@ -800,8 +793,12 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         emit OrderRegistered(orderHash, order.maker);
     }
 
+    function _decimalsOf(address token) internal view returns (uint256) {
+        return IERC20Metadata(token).decimals();
+    }
+
     function _validateOrderParams(Order calldata order) private view {
-        uint256 normalizedAmount = order.amountIn * (10 ** (18 - IERC20Metadata(order.tokenIn).decimals()));
+        uint256 normalizedAmount = order.amountIn * (10 ** (18 - _decimalsOf(order.tokenIn)));
         if (normalizedAmount < minExecutionValue) revert ExecutionTooSmall();
         if (order.referralFeeBps > maxReferralFeeBps) revert ReferralFeeTooHigh();
         if (order.referralFeeBps > 0 && order.referrer == address(0)) revert ZeroAddress();
@@ -963,15 +960,27 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         }
     }
 
+    /// @notice Forward native ETH to `to`, reverting on failure. Shared by the
+    /// swap refund/unwrap paths and the order unwrap path so the call+check
+    /// sequence exists once (smaller bytecode). All callers are nonReentrant.
+    function _sendETH(address to, uint256 amount) private {
+        (bool ok, ) = to.call{value: amount}("");
+        if (!ok) revert ETHTransferFailed();
+    }
+
+    /// @notice Unwrap WETH to native ETH, then forward it to `to`.
+    function _unwrapAndSendETH(address to, uint256 amount) private {
+        WETH.withdraw(amount);
+        _sendETH(to, amount);
+    }
+
     /// @notice Pay the order's proceeds to the receiver. If tokenOut is WETH
     /// and the maker requested unwrap, withdraw to native ETH and forward;
     /// otherwise transfer the ERC20.
     function _sendToUser(Order calldata order, uint256 amount) internal {
         address receiver = order.receiver != address(0) ? order.receiver : order.maker;
         if (order.tokenOut == address(WETH) && order.makerTraits.unwrapWeth()) {
-            WETH.withdraw(amount);
-            (bool ok, ) = receiver.call{value: amount}("");
-            if (!ok) revert ETHTransferFailed();
+            _unwrapAndSendETH(receiver, amount);
         } else {
             order.tokenOut.safeTransfer(receiver, amount);
         }
@@ -981,8 +990,7 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
         if ((!order.makerTraits.surplusEnabled() && !globalSurplusEnabled) || oraclePrice == 0) {
             return (amountOut, 0);
         }
-            uint8 decimalsIn = IERC20Metadata(order.tokenIn).decimals();
-        uint256 expectedOut = (amountToSwap * oraclePrice) / (10 ** decimalsIn);
+        uint256 expectedOut = (amountToSwap * oraclePrice) / (10 ** _decimalsOf(order.tokenIn));
         if (amountOut <= expectedOut) {
             return (amountOut, 0);
         }
@@ -1094,7 +1102,10 @@ contract EpsilonRouter is EIP712, ReentrancyGuard, Ownable {
     }
     function setMaxReferralFee(uint16 feeBps) external onlyOwnerOrManager { if (feeBps > 1000) revert FeeTooHigh(); maxReferralFeeBps = feeBps; }
     function setMinExecutionValue(uint256 value) external onlyOwnerOrManager { minExecutionValue = value; }
-    function setSurplusSplit(uint16 _orderSplitBps, uint16 _directSwapSplitBps) external onlyOwnerOrManager { if (_orderSplitBps > BPS_DENOMINATOR || _directSwapSplitBps > BPS_DENOMINATOR) revert SurplusSplitTooHigh(); surplusSplitBps = _orderSplitBps; directSwapSurplusSplitBps = _directSwapSplitBps; }
+    // _directSwapSplitBps is accepted (and bounds-checked) for ABI compatibility
+    // with existing callers, but direct-swap surplus capture is not implemented,
+    // so it is intentionally not stored. Wire it up here if that feature lands.
+    function setSurplusSplit(uint16 _orderSplitBps, uint16 _directSwapSplitBps) external onlyOwnerOrManager { if (_orderSplitBps > BPS_DENOMINATOR || _directSwapSplitBps > BPS_DENOMINATOR) revert SurplusSplitTooHigh(); surplusSplitBps = _orderSplitBps; }
     function setGlobalSurplusEnabled(bool _enabled) external onlyOwnerOrManager { globalSurplusEnabled = _enabled; emit GlobalSurplusToggled(_enabled); }
     function setMatchingFee(uint16 _matchingFeeBps) external onlyOwnerOrManager { if (_matchingFeeBps > 100) revert FeeTooHigh(); matchingFeeBps = _matchingFeeBps; }
     function emergencyWithdraw(address token, address to, uint256 amount) external onlyOwnerOrManager { if (to == address(0)) revert ZeroAddress(); token.safeTransfer(to, amount); emit EmergencyWithdrawal(token, to, amount); }
