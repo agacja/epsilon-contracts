@@ -12,19 +12,19 @@ interface IEpsilonRouterAdmin {
     function setPriceVerifier(address verifier) external;
     function setFallbackOracles(address[] calldata adapters) external;
     function setPostHookGasLimit(uint256 gasLimit) external;
-    function setTriggerToleranceBps(uint16 bps) external;
-    function setPairDefaultSlippageBps(address tokenA, address tokenB, uint16 bps) external;
-    function setGlobalDefaultSlippageBps(uint16 bps) external;
+    function setTriggerTolerancePpm(uint32 ppm) external;
+    function setPairDefaultSlippagePpm(address tokenA, address tokenB, uint32 ppm) external;
+    function setGlobalDefaultSlippagePpm(uint32 ppm) external;
     function setAllowedTarget(address target, bool allowed) external;
     function setGlobalKeeper(address keeper, bool status) external;
     function setTrustedKeeper(address keeper, bool status) external;
     function setAuthorizedMatcher(address matcher, bool allowed) external;
-    function setProtocolFee(uint16 feeBps, address collector) external;
-    function setMaxReferralFee(uint16 feeBps) external;
+    function setProtocolFee(uint32 feePpm, address collector) external;
+    function setMaxReferralFee(uint32 feePpm) external;
     function setMinExecutionValue(uint256 value) external;
-    function setSurplusSplit(uint16 orderSplitBps, uint16 directSwapSplitBps) external;
+    function setSurplusSplit(uint32 orderSplitPpm, uint32 directSwapSplitPpm) external;
     function setGlobalSurplusEnabled(bool enabled) external;
-    function setMatchingFee(uint16 matchingFeeBps) external;
+    function setMatchingFee(uint32 matchingFeePpm) external;
 }
 
 
@@ -57,27 +57,27 @@ contract EpsilonManager is Ownable {
         router.setPostHookGasLimit(gasLimit);
     }
 
-    function setTriggerToleranceBps(uint16 bps) external onlyOwner {
-        router.setTriggerToleranceBps(bps);
+    function setTriggerTolerancePpm(uint32 ppm) external onlyOwner {
+        router.setTriggerTolerancePpm(ppm);
     }
 
-    function setGlobalDefaultSlippageBps(uint16 bps) external onlyOwner {
-        router.setGlobalDefaultSlippageBps(bps);
+    function setGlobalDefaultSlippagePpm(uint32 ppm) external onlyOwner {
+        router.setGlobalDefaultSlippagePpm(ppm);
     }
 
-    function setPairDefaultSlippageBps(address tokenA, address tokenB, uint16 bps) external onlyOwner {
-        router.setPairDefaultSlippageBps(tokenA, tokenB, bps);
+    function setPairDefaultSlippagePpm(address tokenA, address tokenB, uint32 ppm) external onlyOwner {
+        router.setPairDefaultSlippagePpm(tokenA, tokenB, ppm);
     }
 
-    function setPairDefaultSlippageBpsBatch(
+    function setPairDefaultSlippagePpmBatch(
         address[] calldata tokensA,
         address[] calldata tokensB,
-        uint16[] calldata bps
+        uint32[] calldata ppm
     ) external onlyOwner {
         uint256 n = tokensA.length;
-        if (tokensB.length != n || bps.length != n) revert LengthMismatch();
+        if (tokensB.length != n || ppm.length != n) revert LengthMismatch();
         for (uint256 i; i < n; ) {
-            router.setPairDefaultSlippageBps(tokensA[i], tokensB[i], bps[i]);
+            router.setPairDefaultSlippagePpm(tokensA[i], tokensB[i], ppm[i]);
             unchecked { ++i; }
         }
     }
@@ -138,28 +138,28 @@ contract EpsilonManager is Ownable {
 
     // ============ Fees / surplus ============
 
-    function setProtocolFee(uint16 feeBps, address collector) external onlyOwner {
-        router.setProtocolFee(feeBps, collector);
+    function setProtocolFee(uint32 feePpm, address collector) external onlyOwner {
+        router.setProtocolFee(feePpm, collector);
     }
 
-    function setMaxReferralFee(uint16 feeBps) external onlyOwner {
-        router.setMaxReferralFee(feeBps);
+    function setMaxReferralFee(uint32 feePpm) external onlyOwner {
+        router.setMaxReferralFee(feePpm);
     }
 
     function setMinExecutionValue(uint256 value) external onlyOwner {
         router.setMinExecutionValue(value);
     }
 
-    function setSurplusSplit(uint16 orderSplitBps, uint16 directSwapSplitBps) external onlyOwner {
-        router.setSurplusSplit(orderSplitBps, directSwapSplitBps);
+    function setSurplusSplit(uint32 orderSplitPpm, uint32 directSwapSplitPpm) external onlyOwner {
+        router.setSurplusSplit(orderSplitPpm, directSwapSplitPpm);
     }
 
     function setGlobalSurplusEnabled(bool enabled) external onlyOwner {
         router.setGlobalSurplusEnabled(enabled);
     }
 
-    function setMatchingFee(uint16 matchingFeeBps) external onlyOwner {
-        router.setMatchingFee(matchingFeeBps);
+    function setMatchingFee(uint32 matchingFeePpm) external onlyOwner {
+        router.setMatchingFee(matchingFeePpm);
     }
 
     function emergencyWithdraw(address token, address to, uint256 amount) external onlyOwner {

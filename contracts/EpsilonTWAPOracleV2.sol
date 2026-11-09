@@ -20,6 +20,9 @@ interface IUniswapV3Pool {
     function observe(uint32[] calldata secondsAgos)
         external view
         returns (int56[] memory tickCumulatives, uint160[] memory secondsPerLiquidityCumulativeX128s);
+    function observations(uint256 index)
+        external view
+        returns (uint32 blockTimestamp, int56 tickCumulative, uint160 secondsPerLiquidityCumulativeX128, bool initialized);
     function liquidity() external view returns (uint128);
     function token0() external view returns (address);
     function token1() external view returns (address);
@@ -30,29 +33,18 @@ interface IUniswapV3Factory {
 }
 
 /// @title EpsilonTWAPOracleV2
-/// @notice Multi-factory TWAP oracle. Drop-in replacement for EpsilonTWAPOracle.
-/// @dev External ABI preserved for compatibility with EpsilonPriceVerifier and
-///      off-chain consumers (broken-pairs detector, frontend). New capabilities
-///      vs V1:
-///        - Multiple Uniswap V3-compatible factories (Uniswap, AlienBase V3, Pancake V3, etc.)
-///        - Auto-discovery picks the deepest qualifying pool across all factories
-///        - Per-pair minLiquidity override (decimal-aware tuning per pair)
-///        - Explicit pool-override path takes priority over auto-discovery
-///        - Error selectors unchanged so existing revert decoder keeps working
-///
-///      V2-only pairs (no V3 pool exists anywhere) are NOT supported. For those,
-///      a separate off-chain attestation system is the right approach.
+/// @notice Multi-factory TWAP oracle; drop-in for EpsilonTWAPOracle (ABI preserved).
 contract EpsilonTWAPOracleV2 is Ownable {
     using EnumerableSetLib for EnumerableSetLib.AddressSet;
 
-    uint256 private constant BPS_DENOMINATOR = 10000;
+    // PPM (1e6) denominator — matches EpsilonRouter (1 bps = 100 ppm).
+    uint256 private constant PPM_DENOMINATOR = 1_000_000;
 
     /// @notice V3-compatible factories searched during auto-discovery.
-    /// @dev Solady EnumerableSetLib packs small sets (≤3) into a single slot.
     EnumerableSetLib.AddressSet private _factories;
 
     uint32 public twapPeriod = 300;
-    uint24 public maxDeviationBps = 200;
+    uint32 public maxDeviationPpm = 20_000; // 2% default
     uint16 public minObservationCardinality = 10;
     uint128 public minLiquidity = 1e18;
 
@@ -65,7 +57,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
     event FactoryAdded(address indexed factory, uint256 indexed index);
     event FactoryRemoved(address indexed factory);
     event TWAPPeriodSet(uint32 period);
-    event MaxDeviationSet(uint24 bps);
+    event MaxDeviationSet(uint32 ppm);
     event FeeTierPreferenceSet(uint24[] feeTiers);
     event PairPoolOverrideSet(address indexed token0, address indexed token1, address pool);
     event PairMinLiquiditySet(address indexed token0, address indexed token1, uint128 minLiq);
@@ -73,7 +65,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
     event MinLiquiditySet(uint128 liquidity);
 
     // ============ ERRORS ============
-    // Selectors match V1 so the keeper's revert decoder keeps recognizing them.
+    // selectors match V1 so the keeper's revert decoder keeps recognizing them
     error InvalidTWAPPeriod();
     error InvalidDeviation();
     error PoolNotFound();
@@ -131,10 +123,10 @@ contract EpsilonTWAPOracleV2 is Ownable {
         emit TWAPPeriodSet(_period);
     }
 
-    function setMaxDeviation(uint24 _bps) external onlyOwner {
-        if (_bps == 0 || _bps > 1000) revert InvalidDeviation();
-        maxDeviationBps = _bps;
-        emit MaxDeviationSet(_bps);
+    function setMaxDeviation(uint32 _ppm) external onlyOwner {
+        if (_ppm == 0 || _ppm > 100_000) revert InvalidDeviation();
+        maxDeviationPpm = _ppm;
+        emit MaxDeviationSet(_ppm);
     }
 
     function setFeeTierPreference(uint24[] calldata _feeTiers) external onlyOwner {
@@ -177,7 +169,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         (address token0, address token1) = tokenIn < tokenOut ? (tokenIn, tokenOut) : (tokenOut, tokenIn);
         bytes32 pairKey = keccak256(abi.encodePacked(token0, token1));
 
-        // Explicit override always wins — trusted by owner, no liquidity check.
+        // explicit override always wins — trusted by owner, no liquidity check
         pool = pairPoolOverride[pairKey];
         if (pool != address(0)) {
             return pool;
@@ -219,7 +211,22 @@ contract EpsilonTWAPOracleV2 is Ownable {
     }
 
     function isTWAPAvailable(address tokenIn, address tokenOut) external view returns (bool) {
-        return getBestPool(tokenIn, tokenOut) != address(0);
+        address pool = getBestPool(tokenIn, tokenOut);
+        if (pool == address(0)) return false;
+        // cardinality does not imply span ≥ twapPeriod; fast blocks make observe() revert OLD
+        return _observationSpanCovers(IUniswapV3Pool(pool), twapPeriod);
+    }
+
+    /// @dev True when observe([period, 0]) will not revert "OLD".
+    function _observationSpanCovers(IUniswapV3Pool pool, uint32 period) internal view returns (bool) {
+        (, , uint16 index, uint16 cardinality, , , ) = pool.slot0();
+        if (cardinality < 2) return false;
+        (uint32 oldestTs, , , bool initialized) = pool.observations((uint256(index) + 1) % cardinality);
+        if (!initialized) {
+            // buffer not fully wrapped yet — the oldest observation is slot 0
+            (oldestTs, , , ) = pool.observations(0);
+        }
+        return block.timestamp >= uint256(oldestTs) + period;
     }
 
     // ============ PRICE FUNCTIONS ============
@@ -230,13 +237,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         price = _computeTWAPPrice(IUniswapV3Pool(pool), tokenIn, tokenOut);
     }
 
-    /// @notice Non-reverting variant of getTWAPPrice. Returns 0 when no pool
-    ///         exists or the price computation would otherwise revert.
-    ///         Used by the OracleComposer to try multiple intermediates without
-    ///         paying try-catch overhead on the hot path.
-    /// @dev 0 is a safe sentinel — a price of 0 is never valid in a swap
-    ///      context (infinite slippage). Same pattern as Chainlink callers
-    ///      that check `answer > 0` from `latestRoundData`.
+    /// @notice Non-reverting getTWAPPrice; returns 0 when unavailable.
     function tryGetTWAPPrice(address tokenIn, address tokenOut)
         external
         view
@@ -246,12 +247,43 @@ contract EpsilonTWAPOracleV2 is Ownable {
         if (pool == address(0)) return 0;
 
         IUniswapV3Pool p = IUniswapV3Pool(pool);
-        // Need cardinality >= 2 for observe() to work. If lower, signal
-        // unavailable — composer will try the next intermediate.
         (, , , uint16 cardinality, , , ) = p.slot0();
         if (cardinality < 2) return 0;
 
-        price = _computeTWAPPrice(p, tokenIn, tokenOut);
+        // try/catch needs an external call — self-call swallows OLD/zero-price reverts to 0
+        try this.computeTWAPPriceExternal(pool, tokenIn, tokenOut) returns (uint256 p_) {
+            price = p_;
+        } catch {
+            price = 0;
+        }
+    }
+
+    /// @notice pool != 0 with price 0 means configured-but-broken, not unpriced.
+    function tryGetTWAPPriceWithPool(address tokenIn, address tokenOut)
+        external
+        view
+        returns (uint256 price, address pool)
+    {
+        pool = getBestPool(tokenIn, tokenOut);
+        if (pool == address(0)) return (0, address(0));
+
+        (, , , uint16 cardinality, , , ) = IUniswapV3Pool(pool).slot0();
+        if (cardinality < 2) return (0, pool);
+
+        try this.computeTWAPPriceExternal(pool, tokenIn, tokenOut) returns (uint256 p) {
+            price = p;
+        } catch {
+            price = 0;
+        }
+    }
+
+    /// @dev Self-call target for tryGetTWAPPrice's try/catch.
+    function computeTWAPPriceExternal(address pool, address tokenIn, address tokenOut)
+        external
+        view
+        returns (uint256)
+    {
+        return _computeTWAPPrice(IUniswapV3Pool(pool), tokenIn, tokenOut);
     }
 
     function getSpotPrice(address tokenIn, address tokenOut) external view returns (uint256 price) {
@@ -299,7 +331,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         if (cardinality < 2) revert TWAPNotAvailable();
 
         uint160 sqrtPriceX96TWAP = _getSqrtPriceX96TWAP(poolContract);
-        if (_calculateDeviationBps(sqrtPriceX96Spot, sqrtPriceX96TWAP) > maxDeviationBps) {
+        if (_calculateDeviationPpm(sqrtPriceX96Spot, sqrtPriceX96TWAP) > maxDeviationPpm) {
             revert TWAPDeviationTooHigh();
         }
     }
@@ -309,7 +341,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         address tokenOut,
         uint256 amountIn,
         uint256 amountOut,
-        uint256 maxSlippageBps
+        uint256 maxSlippagePpm
     ) external view {
         address pool = getBestPool(tokenIn, tokenOut);
         if (pool == address(0)) revert PoolNotFound();
@@ -320,7 +352,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
 
         if (cardinality >= 2) {
             sqrtPriceX96TWAP = _getSqrtPriceX96TWAP(poolContract);
-            if (_calculateDeviationBps(sqrtPriceX96Spot, sqrtPriceX96TWAP) > maxDeviationBps) {
+            if (_calculateDeviationPpm(sqrtPriceX96Spot, sqrtPriceX96TWAP) > maxDeviationPpm) {
                 revert TWAPDeviationTooHigh();
             }
         } else {
@@ -330,7 +362,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
         uint256 twapPrice = _priceFromSqrtX96(sqrtPriceX96TWAP, tokenIn, tokenOut);
         uint256 unitIn = 10 ** IERC20Metadata(tokenIn).decimals();
         uint256 expectedOut = FullMath.mulDiv(amountIn, twapPrice, unitIn);
-        uint256 minAcceptable = FullMath.mulDiv(expectedOut, BPS_DENOMINATOR - maxSlippageBps, BPS_DENOMINATOR);
+        uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - maxSlippagePpm, PPM_DENOMINATOR);
 
         if (amountOut < minAcceptable) revert TWAPDeviationTooHigh();
     }
@@ -340,7 +372,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
     function checkDeviation(address tokenIn, address tokenOut) external view returns (
         uint160 spotSqrtPrice,
         uint160 twapSqrtPrice,
-        uint256 deviationBps,
+        uint256 deviationPpm,
         bool isWithinLimit
     ) {
         address pool = getBestPool(tokenIn, tokenOut);
@@ -352,8 +384,8 @@ contract EpsilonTWAPOracleV2 is Ownable {
         if (cardinality < 2) return (spotSqrtPrice, 0, 0, false);
 
         twapSqrtPrice = _getSqrtPriceX96TWAP(poolContract);
-        deviationBps = _calculateDeviationBps(spotSqrtPrice, twapSqrtPrice);
-        isWithinLimit = deviationBps <= maxDeviationBps;
+        deviationPpm = _calculateDeviationPpm(spotSqrtPrice, twapSqrtPrice);
+        isWithinLimit = deviationPpm <= maxDeviationPpm;
     }
 
     function sqrtPriceX96ToPrice(uint160 sqrtPriceX96) external pure returns (uint256 price) {
@@ -377,11 +409,11 @@ contract EpsilonTWAPOracleV2 is Ownable {
         return TickMath.getSqrtRatioAtTick(meanTick);
     }
 
-    function _calculateDeviationBps(uint160 sqrtPrice1, uint160 sqrtPrice2) internal pure returns (uint256) {
+    function _calculateDeviationPpm(uint160 sqrtPrice1, uint160 sqrtPrice2) internal pure returns (uint256) {
         uint256 price1 = FullMath.mulDiv(uint256(sqrtPrice1), uint256(sqrtPrice1), 1 << 96);
         uint256 price2 = FullMath.mulDiv(uint256(sqrtPrice2), uint256(sqrtPrice2), 1 << 96);
 
         (uint256 larger, uint256 smaller) = price1 > price2 ? (price1, price2) : (price2, price1);
-        return FullMath.mulDiv(larger - smaller, BPS_DENOMINATOR, larger);
+        return FullMath.mulDiv(larger - smaller, PPM_DENOMINATOR, larger);
     }
 }

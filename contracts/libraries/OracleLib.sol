@@ -4,69 +4,65 @@ pragma solidity 0.8.28;
 import {IOracleAdapter} from "../interfaces/IOracleAdapter.sol";
 
 interface IEpsilonPriceVerifier {
-    function setPriceContext(address tokenIn, address tokenOut) external;
-    function setSwapValidationContext(
+    /// @return price tokenOut-per-tokenIn (tokenOut smallest units); 0 = no oracle path.
+    /// @dev decIn/decOut are router-committed, pinned at registration — never live decimals().
+    function getPrice(address tokenIn, address tokenOut, uint8 decIn, uint8 decOut) external view returns (uint256);
+    function validateSwap(
         address tokenIn, address tokenOut,
         uint256 amountIn, uint256 amountOut,
-        uint256 maxSlippageOverride, bool isStopLoss
-    ) external;
-    function setSkipValidationContext() external;
+        uint256 maxSlippageOverride, bool isStopLoss,
+        uint8 decIn, uint8 decOut
+    ) external view;
 }
 
-// All entrypoints MUST be `internal` so they inline into the caller's bytecode.
-// Redstone's signed payload lives on msg.data — assembly reads it via
-// calldatasize()/calldatacopy(). An external/public library function would run
-// in a DELEGATECALL frame that sees its own dispatch calldata, not the original
-// Redstone suffix.
+/// @notice Direct-args oracle plumbing; entry points internal so they inline into the Router.
 library OracleLib {
     error PriceTooHigh();
     error PriceVerifierNotSet();
     error NoOracleAvailable();
 
-    bytes4 private constant GET_REDSTONE_PRICE_SELECTOR   = 0x36d2aa99;
-    bytes4 private constant VALIDATE_SWAP_OUTPUT_SELECTOR = 0xc5ecfbd7;
-
+    /// @return price 0 when no oracle path exists at all (see `degraded`).
+    /// @return degraded Primary reverted and no fallback answered — callers must fail closed.
     function getPriceWithFallback(
         address primaryVerifier,
         address[] storage fallbackAdapters,
         address tokenIn,
-        address tokenOut
-    ) internal returns (uint256 price) {
+        address tokenOut,
+        uint8 decIn,
+        uint8 decOut
+    ) internal view returns (uint256 price, bool degraded) {
         if (primaryVerifier == address(0)) revert PriceVerifierNotSet();
 
-        price = _tryRedstonePrice(primaryVerifier, tokenIn, tokenOut);
+        // soft read: revert = advance to fallbacks, but remember it reverted
+        try IEpsilonPriceVerifier(primaryVerifier).getPrice(tokenIn, tokenOut, decIn, decOut) returns (uint256 p) {
+            price = p;
+        } catch {
+            price = 0;
+            degraded = true;
+        }
         if (price != 0) {
             if (price > type(uint128).max) revert PriceTooHigh();
-            return price;
+            return (price, false);
         }
 
         price = _tryFallbackAdapters(fallbackAdapters, tokenIn, tokenOut);
-        if (price != 0) return price;
-
-        revert NoOracleAvailable();
+        if (price != 0) return (price, false);
+        // (0,false) = no oracle anywhere → quote-bounded fills; (0,true) = broken → fail closed
+        return (0, degraded);
     }
 
     function validateSwapOutput(
         address primaryVerifier,
         address tokenIn, address tokenOut,
         uint256 amountIn, uint256 amountOut,
-        uint256 maxSlippageOverride, bool isStopLoss, bool skipValidation
-    ) internal {
+        uint256 maxSlippageOverride, bool isStopLoss, bool skipValidation,
+        uint8 decIn, uint8 decOut
+    ) internal view {
         if (primaryVerifier == address(0)) revert PriceVerifierNotSet();
-
-        if (skipValidation) {
-            IEpsilonPriceVerifier(primaryVerifier).setSkipValidationContext();
-        } else {
-            IEpsilonPriceVerifier(primaryVerifier).setSwapValidationContext(
-                tokenIn, tokenOut, amountIn, amountOut, maxSlippageOverride, isStopLoss
-            );
-        }
-        _forwardRedstoneCallStrict(VALIDATE_SWAP_OUTPUT_SELECTOR, primaryVerifier);
-    }
-
-    function _tryRedstonePrice(address verifier, address tokenIn, address tokenOut) private returns (uint256 price) {
-        IEpsilonPriceVerifier(verifier).setPriceContext(tokenIn, tokenOut);
-        price = _forwardRedstoneCallSoft(GET_REDSTONE_PRICE_SELECTOR, verifier);
+        if (skipValidation) return;
+        IEpsilonPriceVerifier(primaryVerifier).validateSwap(
+            tokenIn, tokenOut, amountIn, amountOut, maxSlippageOverride, isStopLoss, decIn, decOut
+        );
     }
 
     function _tryFallbackAdapters(
@@ -86,37 +82,5 @@ library OracleLib {
             unchecked { ++i; }
         }
         return 0;
-    }
-
-    function _forwardRedstoneCallStrict(bytes4 selector, address verifier) private returns (uint256 result) {
-        assembly {
-            let originalMemPtr := mload(0x40)
-            let ptr := originalMemPtr
-            mstore(ptr, selector)
-            let calldataLen := calldatasize()
-            calldatacopy(add(ptr, 0x04), 0x04, sub(calldataLen, 0x04))
-            let success := staticcall(gas(), verifier, ptr, calldataLen, ptr, 0x20)
-            if iszero(success) {
-                returndatacopy(0, 0, returndatasize())
-                revert(0, returndatasize())
-            }
-            result := mload(ptr)
-            mstore(0x40, originalMemPtr)
-        }
-    }
-
-    function _forwardRedstoneCallSoft(bytes4 selector, address verifier) private returns (uint256 result) {
-        assembly {
-            let originalMemPtr := mload(0x40)
-            let ptr := originalMemPtr
-            mstore(ptr, selector)
-            let calldataLen := calldatasize()
-            calldatacopy(add(ptr, 0x04), 0x04, sub(calldataLen, 0x04))
-            let success := staticcall(gas(), verifier, ptr, calldataLen, ptr, 0x20)
-            switch success
-            case 0 { result := 0 }
-            default { result := mload(ptr) }
-            mstore(0x40, originalMemPtr)
-        }
     }
 }

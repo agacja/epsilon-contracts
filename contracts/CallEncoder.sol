@@ -11,11 +11,7 @@ contract CallEncoder {
     bytes1 constant V3_SWAP_EXACT_IN = 0x00;
     bytes1 constant V3_SWAP_EXACT_OUT = 0x01;
     
-    /* ========== UNISWAP V3 (UNIVERSAL ROUTER) ==========
-     * Works for any UniversalRouter-compatible target. Because Uniswap V3 has been
-     * forked by SushiSwap/PancakeSwap/etc., you can pass those routers as `router`
-     * — the calldata layout is identical.
-     */
+    /* ========== UNISWAP V3 (UNIVERSAL ROUTER) ========== */
     function encodeUniversalRouterV3Swap(
         address router,
         address tokenIn,
@@ -51,11 +47,7 @@ contract CallEncoder {
         );
     }
 
-    /* ========== UNISWAP V3 (SWAPROUTER02 / SushiSwap V3 SwapRouter) ==========
-     * exactInputSingle entry used by SwapRouter02 and any V3 fork that ships the
-     * ISwapRouter interface (SushiSwap V3, PancakeSwap V3, etc.). For aggregator
-     * splits across fee tiers, call this twice with the same `router` but different `fee`.
-     */
+    /* ========== UNISWAP V3 (SWAPROUTER02 / SushiSwap V3 SwapRouter) ========== */
     struct ExactInputSingleParams {
         address tokenIn;
         address tokenOut;
@@ -77,14 +69,8 @@ contract CallEncoder {
         );
     }
 
-    /* ========== UNISWAP V3 MULTI-HOP (SwapRouter02 exactInput) ==========
-     * Multi-hop swap through an intermediate token (e.g. USDC → WETH → BRETT).
-     * The `path` is bytes-packed: [tokenIn][fee0][intermediate][fee1][tokenOut]
-     * (20+3+20+3+20 = 66 bytes for a 2-hop path). Use encodeUniV3Path to build.
-     *
-     * Used by the quoter when no direct (single-pool) quote exists — e.g.
-     * memecoin/stablecoin pairs where liquidity only lives via WETH.
-     */
+    /* ========== UNISWAP V3 MULTI-HOP (SwapRouter02 exactInput) ========== */
+    // path is bytes-packed [tokenIn][fee0][mid][fee1][tokenOut]; build via encodeUniswapV3Path
     struct ExactInputParams {
         bytes path;
         address recipient;
@@ -146,10 +132,7 @@ contract CallEncoder {
         );
     }
     
-    /* ========== AERODROME (VELODROME V2 FORKS) ==========
-     * swapExactTokensForTokens on the Aerodrome/Velodrome Router. The `routes`
-     * array uses the (from, to, stable, factory) tuple that V2 forks expect.
-     */
+    /* ========== AERODROME (VELODROME V2 FORKS) ========== */
     struct AerodromeRoute {
         address from;
         address to;
