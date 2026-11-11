@@ -121,7 +121,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
             uint256 remaining = storedTotalExecutions - (executionsCompleted + 1);
             emit OrderFilled(orderHash, maker, msg.sender, makingAmount, amountOut, remaining);
             if (remaining == 0) {
-                _invalidateOrder(order, orderHash, 0, order.amountIn, maker);
+                _invalidateOrder(order, orderHash, order.amountIn, order.amountIn, maker);
                 delete orderData[orderHash];
                 delete _orderCreator[orderHash];
             }

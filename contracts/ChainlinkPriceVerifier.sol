@@ -159,7 +159,7 @@ contract ChainlinkPriceVerifier is Ownable {
         if (answer != 0) revert SequencerDown(); // 1 = down, 0 = up
         // startedAt == 0 = round not populated; would otherwise read as up-and-past-grace
         if (startedAt == 0) revert SequencerDown();
-        if (block.timestamp - startedAt <= sequencerGracePeriod) revert GracePeriodNotOver();
+        if (startedAt > block.timestamp || block.timestamp - startedAt <= sequencerGracePeriod) revert GracePeriodNotOver();
     }
 
     // ============ CHAINLINK READS ============
@@ -260,6 +260,7 @@ contract ChainlinkPriceVerifier is Ownable {
     }
 
     function _getPrice(address tokenIn, address tokenOut, uint8 decimalsOut) internal view returns (uint256 price) {
+        _requireSequencerUp();
         bool degraded;
         (price, , , degraded) = _resolvePriceDetailed(tokenIn, tokenOut, decimalsOut);
         // fail closed: returning 0 would downgrade a broken pair to quote-bounded fills
@@ -314,6 +315,7 @@ contract ChainlinkPriceVerifier is Ownable {
         uint8 decIn,
         uint8 decOut
     ) internal view {
+        _requireSequencerUp();
         uint256 maxSlippage = maxSlippageOverride > 0 ? maxSlippageOverride : maxSlippagePpm;
         if (isStopLoss) maxSlippage = maxSlippage * 2;
 
