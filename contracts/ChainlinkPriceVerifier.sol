@@ -17,6 +17,7 @@ interface IEpsilonTWAPOracle {
 
 interface IEpsilonOracleComposer {
     function getDerivedPrice(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate);
+    function getDerivedPriceStatus(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate, bool degraded);
     function derivedPriceSlippagePpmBonus() external view returns (uint32);
 }
 
@@ -54,6 +55,15 @@ contract ChainlinkPriceVerifier is Ownable {
     address public sequencerUptimeFeed;
     uint256 public sequencerGracePeriod = 3600; // 1h after sequencer restart
 
+    /// @notice Pair must resolve to a price: a zero (unpriced) result reverts instead of filling quote-bounded.
+    mapping(bytes32 => bool) public pairMustBePriced;
+
+    uint32 internal constant MIN_STALENESS = 60;
+    uint32 internal constant MAX_STALENESS = 172_800; // 48h
+    uint256 internal constant MIN_SEQUENCER_GRACE = 300;
+    uint256 internal constant MAX_SEQUENCER_GRACE = 86_400;
+    uint256 internal constant PROBE_GAS = 300_000; // a mistyped address must fail cheaply, not burn the transaction
+
     // ============ EVENTS ============
     event RouterSet(address indexed router);
     event TWAPOracleSet(address indexed oracle);
@@ -65,6 +75,7 @@ contract ChainlinkPriceVerifier is Ownable {
     event DefaultMaxStalenessSet(uint32 seconds_);
     event SequencerUptimeFeedSet(address indexed feed, uint256 gracePeriod);
     event PairOraclePreferenceSet(address indexed tokenA, address indexed tokenB, bool preferTWAP);
+    event PairMustBePricedSet(address indexed token0, address indexed token1, bool required);
 
     // ============ ERRORS ============
     error FeedNotSet();
@@ -79,6 +90,13 @@ contract ChainlinkPriceVerifier is Ownable {
     error SequencerDown();       // PORT: new — Arbitrum-family sequencer gate
     error GracePeriodNotOver();  // PORT: new
     error OracleDegraded();      // a configured source exists but is unreadable right now
+    error RequiredPairUnpriced(); // a must-be-priced pair has no source right now
+    error InvalidStaleness();
+    error InvalidGracePeriod();
+    error InvalidSequencerFeed();
+    error InvalidPair();
+    error InvalidFeed();
+    error InvalidOracle();
 
     constructor() {
         _initializeOwner(msg.sender);
@@ -92,14 +110,37 @@ contract ChainlinkPriceVerifier is Ownable {
         emit RouterSet(_router);
     }
 
+    /// @dev address(0) disables the TWAP path; anything else must answer the availability probe.
     function setTWAPOracle(address _twapOracle) external onlyOwner {
+        if (
+            _twapOracle != address(0)
+                && !_answers(_twapOracle, abi.encodeCall(IEpsilonTWAPOracle.isTWAPAvailable, (address(1), address(2))), PROBE_GAS, 1)
+        ) revert InvalidOracle();
         twapOracle = IEpsilonTWAPOracle(_twapOracle);
         emit TWAPOracleSet(_twapOracle);
     }
 
+    /// @dev address(0) disables composition; anything else must answer the bonus and status probes.
     function setOracleComposer(address _composer) external onlyOwner {
+        if (
+            _composer != address(0)
+                && (
+                    !_answers(_composer, abi.encodeCall(IEpsilonOracleComposer.derivedPriceSlippagePpmBonus, ()), PROBE_GAS, 1)
+                        || !_answers(
+                            _composer, abi.encodeCall(IEpsilonOracleComposer.getDerivedPriceStatus, (address(1), address(2))), PROBE_GAS, 3
+                        )
+                )
+        ) revert InvalidOracle();
         oracleComposer = IEpsilonOracleComposer(_composer);
         emit OracleComposerSet(_composer);
+    }
+
+    /// @dev A pointer needs code and a complete answer (one ABI word per return value) to a representative call.
+    function _answers(address target, bytes memory callData, uint256 gasCap, uint256 words) private view returns (bool ok) {
+        if (target.code.length == 0) return false;
+        bytes memory ret;
+        (ok, ret) = target.staticcall{gas: gasCap}(callData);
+        return ok && ret.length == words * 32;
     }
 
     /// @notice Master on/off switch for the Chainlink direct path (default OFF).
@@ -108,20 +149,48 @@ contract ChainlinkPriceVerifier is Ownable {
         emit ChainlinkEnabledSet(enabled);
     }
 
+    /// @dev A non-zero aggregator is probed (decimals, positive fresh answer) against the token's effective max
+    ///      age, so set the age first. address(0) removes the feed; flagged pairs then revert instead of downgrading.
     function setChainlinkFeed(address token, address aggregator) external onlyOwner {
-        chainlinkFeeds[token] = aggregator;
-        emit ChainlinkFeedSet(token, aggregator);
+        _setFeed(token, aggregator);
     }
 
     function setChainlinkFeeds(address[] calldata tokens, address[] calldata aggregators) external onlyOwner {
         if (tokens.length != aggregators.length) revert LengthMismatch();
-        for (uint256 i = 0; i < tokens.length; i++) {
-            chainlinkFeeds[tokens[i]] = aggregators[i];
-            emit ChainlinkFeedSet(tokens[i], aggregators[i]);
+        uint256 n = tokens.length;
+        for (uint256 i; i < n; ++i) _setFeed(tokens[i], aggregators[i]);
+    }
+
+    function _setFeed(address token, address aggregator) internal {
+        if (token == address(0)) revert AddressZero();
+        if (aggregator != address(0)) {
+            if (aggregator.code.length == 0) revert InvalidFeed();
+            int256 answer;
+            uint256 updatedAt;
+            uint8 feedDecimals;
+            try IChainlinkAggregator(aggregator).latestRoundData{gas: PROBE_GAS}() returns (uint80, int256 a, uint256, uint256 u, uint80) {
+                (answer, updatedAt) = (a, u);
+            } catch {
+                revert InvalidFeed();
+            }
+            try IChainlinkAggregator(aggregator).decimals{gas: PROBE_GAS}() returns (uint8 d) {
+                feedDecimals = d;
+            } catch {
+                revert InvalidFeed();
+            }
+            if (answer <= 0 || updatedAt == 0) revert InvalidPrice();
+            if (feedDecimals > 18) revert FeedDecimalsTooHigh();
+            uint32 staleness = feedMaxStaleness[token];
+            if (staleness == 0) staleness = defaultMaxStaleness;
+            if (block.timestamp > updatedAt + staleness) revert PriceStale();
         }
+        chainlinkFeeds[token] = aggregator;
+        emit ChainlinkFeedSet(token, aggregator);
     }
 
     function setFeedMaxStaleness(address token, uint32 seconds_) external onlyOwner {
+        if (token == address(0)) revert AddressZero();
+        if (seconds_ < MIN_STALENESS || seconds_ > MAX_STALENESS) revert InvalidStaleness();
         feedMaxStaleness[token] = seconds_;
         emit FeedMaxStalenessSet(token, seconds_);
     }
@@ -133,17 +202,39 @@ contract ChainlinkPriceVerifier is Ownable {
     }
 
     function setDefaultMaxStaleness(uint32 _seconds) external onlyOwner {
+        if (_seconds < MIN_STALENESS || _seconds > MAX_STALENESS) revert InvalidStaleness();
         defaultMaxStaleness = _seconds;
         emit DefaultMaxStalenessSet(_seconds);
     }
 
+    /// @dev A non-zero feed is required and probed; the gate is disabled only by disableSequencerGate().
     function setSequencerUptimeFeed(address _feed, uint256 _gracePeriod) external onlyOwner {
+        if (_feed == address(0) || _feed.code.length == 0) revert InvalidSequencerFeed();
+        if (_gracePeriod < MIN_SEQUENCER_GRACE || _gracePeriod > MAX_SEQUENCER_GRACE) revert InvalidGracePeriod();
+        try IChainlinkAggregator(_feed).latestRoundData{gas: PROBE_GAS}() returns (uint80, int256 answer, uint256 startedAt, uint256, uint80) {
+            if ((answer != 0 && answer != 1) || startedAt == 0 || startedAt > block.timestamp) revert InvalidSequencerFeed();
+        } catch {
+            revert InvalidSequencerFeed();
+        }
         sequencerUptimeFeed = _feed;
         sequencerGracePeriod = _gracePeriod;
         emit SequencerUptimeFeedSet(_feed, _gracePeriod);
     }
 
+    function disableSequencerGate() external onlyOwner {
+        sequencerUptimeFeed = address(0);
+        emit SequencerUptimeFeedSet(address(0), sequencerGracePeriod);
+    }
+
+    function setPairMustBePriced(address tokenA, address tokenB, bool required) external onlyOwner {
+        if (tokenA == tokenB || tokenA == address(0) || tokenB == address(0)) revert InvalidPair();
+        (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
+        pairMustBePriced[keccak256(abi.encodePacked(token0, token1))] = required;
+        emit PairMustBePricedSet(token0, token1, required);
+    }
+
     function setPairOraclePreference(address tokenA, address tokenB, bool preferTWAP) external onlyOwner {
+        if (tokenA == tokenB || tokenA == address(0) || tokenB == address(0)) revert InvalidPair();
         (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
         bytes32 pairKey = keccak256(abi.encodePacked(token0, token1));
         pairPrefersTWAP[pairKey] = preferTWAP;
@@ -243,8 +334,10 @@ contract ChainlinkPriceVerifier is Ownable {
             return (_getChainlinkPriceInternal(tokenIn, tokenOut, decimalsOut), true, address(0), false);
         }
         if (address(oracleComposer) != address(0)) {
-            (price, intermediate) = oracleComposer.getDerivedPrice(tokenIn, tokenOut);
+            bool composedDegraded;
+            (price, intermediate, composedDegraded) = oracleComposer.getDerivedPriceStatus(tokenIn, tokenOut);
             if (price > 0) return (price, false, intermediate, false);
+            if (composedDegraded) degraded = true;
         }
         return (0, false, address(0), degraded);
     }
@@ -265,6 +358,7 @@ contract ChainlinkPriceVerifier is Ownable {
         (price, , , degraded) = _resolvePriceDetailed(tokenIn, tokenOut, decimalsOut);
         // fail closed: returning 0 would downgrade a broken pair to quote-bounded fills
         if (degraded) revert OracleDegraded();
+        if (price == 0 && pairMustBePriced[_getPairKey(tokenIn, tokenOut)]) revert RequiredPairUnpriced();
     }
 
     function _getChainlinkPriceInternal(address tokenIn, address tokenOut, uint8 decimalsOut) internal view returns (uint256 price) {
@@ -318,6 +412,7 @@ contract ChainlinkPriceVerifier is Ownable {
         _requireSequencerUp();
         uint256 maxSlippage = maxSlippageOverride > 0 ? maxSlippageOverride : maxSlippagePpm;
         if (isStopLoss) maxSlippage = maxSlippage * 2;
+        if (maxSlippage > PPM_DENOMINATOR) maxSlippage = PPM_DENOMINATOR;
 
         (bool useChainlink, bool useTWAP) = _selectOracle(tokenIn, tokenOut);
 
@@ -345,8 +440,8 @@ contract ChainlinkPriceVerifier is Ownable {
             }
         }
 
-        // no oracle path: fail open (V1 policy); front door gated by indexer preflight
-        return;
+        // no oracle path: unflagged pairs fail open (front door gated by indexer preflight)
+        if (pairMustBePriced[_getPairKey(tokenIn, tokenOut)]) revert RequiredPairUnpriced();
     }
 
     function _validateWithChainlink(
@@ -376,6 +471,36 @@ contract ChainlinkPriceVerifier is Ownable {
     }
 
     // ============ VIEW HELPERS ============
+
+    function mustBePriced(address tokenA, address tokenB) external view returns (bool) {
+        return pairMustBePriced[_getPairKey(tokenA, tokenB)];
+    }
+
+    /// @return aggregator address(0) when no feed; maxAge effective max staleness in seconds (0 without a feed).
+    function feedConfig(address token) external view returns (address aggregator, uint32 maxAge) {
+        aggregator = chainlinkFeeds[token];
+        if (aggregator == address(0)) return (address(0), 0);
+        maxAge = feedMaxStaleness[token];
+        if (maxAge == 0) maxAge = defaultMaxStaleness;
+    }
+
+    /// @return state 0 up or gate disabled, 1 down/unreadable, 2 recovering; resumeAt first second prices are served (state 2).
+    function sequencerStatus() external view returns (uint8 state, uint256 startedAt, uint256 resumeAt) {
+        address feed = sequencerUptimeFeed;
+        if (feed == address(0)) return (0, 0, 0);
+        int256 answer;
+        try IChainlinkAggregator(feed).latestRoundData() returns (uint80, int256 a, uint256 s, uint256, uint80) {
+            answer = a;
+            startedAt = s;
+        } catch {
+            return (1, 0, 0);
+        }
+        if (answer != 0 || startedAt == 0) return (1, startedAt, 0);
+        if (startedAt > block.timestamp || block.timestamp - startedAt <= sequencerGracePeriod) {
+            return (2, startedAt, startedAt + sequencerGracePeriod + 1);
+        }
+        return (0, startedAt, 0);
+    }
 
     function getOracleForPair(address tokenIn, address tokenOut) external view returns (
         bool hasRedstone, // PORT: name kept for ABI compat — now "hasChainlink"

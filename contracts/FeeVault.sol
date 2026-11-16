@@ -15,6 +15,19 @@ interface IWNative {
 /// @dev fund() attributes USDG to the epoch, keeping expiry recovery epoch-scoped.
 interface IRewardsDistributor {
     function fund(uint256 epochId, uint256 usdgAmount) external;
+    function epochs(uint256 epochId)
+        external
+        view
+        returns (
+            bytes32 merkleRoot,
+            uint64 postedAt,
+            uint64 claimDeadline,
+            uint64 claimableAt,
+            bool recovered,
+            uint256 total,
+            uint256 claimedTotal,
+            uint256 funded
+        );
 }
 
 /// @notice Referral-fee custody: platform-signed conversion to USDG, allocator-only exits.
@@ -32,6 +45,7 @@ contract FeeVault is EIP712, Ownable, ReentrancyGuard {
     error ZeroAddress();
     error ContractPaused();
     error UsdgNeedsExplicitAmount();
+    error NothingToAllocate();
     error RenounceDisabled();
 
     struct Call {
@@ -192,9 +206,37 @@ contract FeeVault is EIP712, Ownable, ReentrancyGuard {
     /// @notice Fund an epoch via fund() so the USDG is attributed on-chain.
     /// @dev Deliberately not whenNotPaused: pause must never trap the exits.
     function allocate(uint256 epochId, uint256 usdgAmount) external onlyAllocator nonReentrant {
-        if (distributor == address(0)) revert ZeroAddress();
-        USDG.safeApprove(distributor, usdgAmount);
-        IRewardsDistributor(distributor).fund(epochId, usdgAmount);
+        _allocate(_distributor(), epochId, usdgAmount);
+    }
+
+    /// @notice Fund an epoch with at most `maxAmount`, capped at the room its commitment
+    /// has when this executes. fund() is permissionless and refuses more than that room, so
+    /// an exact allocate() computed beforehand reverts once anyone else funds the epoch.
+    /// @dev The commitment is whatever the root poster posted: `maxAmount` must come from the
+    /// platform's own round, never from the on-chain total or type(uint256).max.
+    function allocateUpTo(uint256 epochId, uint256 maxAmount)
+        external
+        onlyAllocator
+        nonReentrant
+        returns (uint256 amount)
+    {
+        address target = _distributor();
+        (,,,,, uint256 total, uint256 claimedTotal, uint256 funded) = IRewardsDistributor(target).epochs(epochId);
+        uint256 committed = claimedTotal + funded;
+        uint256 room = total > committed ? total - committed : 0;
+        amount = maxAmount < room ? maxAmount : room;
+        if (amount == 0) revert NothingToAllocate();
+        _allocate(target, epochId, amount);
+    }
+
+    function _distributor() private view returns (address target) {
+        target = distributor;
+        if (target == address(0)) revert ZeroAddress();
+    }
+
+    function _allocate(address target, uint256 epochId, uint256 usdgAmount) private {
+        USDG.safeApprove(target, usdgAmount);
+        IRewardsDistributor(target).fund(epochId, usdgAmount);
         emit Allocated(epochId, usdgAmount);
     }
 
@@ -271,5 +313,10 @@ contract FeeVault is EIP712, Ownable, ReentrancyGuard {
     /// @notice Disabled: an ownerless vault could never unpause or rotate keys.
     function renounceOwnership() public payable override {
         revert RenounceDisabled();
+    }
+
+    /// @dev Base supports transient storage; Solady's default keeps the lock in a persistent slot off mainnet.
+    function _useTransientReentrancyGuardOnlyOnMainnet() internal pure override returns (bool) {
+        return false;
     }
 }

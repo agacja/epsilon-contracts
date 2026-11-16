@@ -195,6 +195,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
 
         uint32 rPpm = referrer == address(0) ? 0 : referralFeePpm;
         uint32 aPpm = aggregationFeeCollector == address(0) ? 0 : aggregationFeePpm;
+        _checkSwapFeeFloor(referrer, rPpm, aPpm);
         uint256 referralFee; uint256 protocolFee; uint256 aggregationFee; uint256 amountToSwap;
         if (takeFeesInTokenIn) {
             (referralFee, protocolFee, aggregationFee) = _directSwapFees(amountIn, rPpm, aPpm);
@@ -282,6 +283,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
         uint256 remaining = _checkRemainingMakingAmount(order, orderHash);
         if (fillAmount > remaining) revert MatchAmountTooLarge();
         _checkMatcherFillSize(order.tokenIn, fillAmount, remaining);
+        _checkMatcherEligible(order, orderHash, keeperRecipient, fillAmount);
         oraclePrice = _oraclePrice(order);
         if (order.triggerPrice != 0) {
             if (oraclePrice == 0) revert OrderNotReady();
@@ -315,6 +317,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
         uint256 remaining = _checkRemainingMakingAmount(order, orderHash);
         if (totalFill > remaining) revert MatchAmountTooLarge();
         _checkMatcherFillSize(order.tokenIn, totalFill, remaining);
+        _checkMatcherEligible(order, orderHash, keeperRecipient, totalFill);
         oraclePrice = _oraclePrice(order);
         if (order.triggerPrice != 0) {
             if (oraclePrice == 0) revert OrderNotReady();
@@ -329,6 +332,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
             bool skipValidation = _shouldSkipValidation(order, orderHash);
             (uint8 decIn, uint8 decOut) = _orderPairDecimals(order);
             OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, overflowValidation, overflowOut, skipValidation ? 0 : _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation, decIn, decOut);
+            _enforceQuoteBoundedTrigger(order, oraclePrice, overflowAmount, overflowOut, _effectiveSlippage(order));
             _finalizeFill(order, orderHash, order.maker, overflowAmount, overflowOut, oraclePrice, overflowValidation);
             emit OrderFilled(orderHash, order.maker, keeperRecipient, overflowAmount, overflowOut, 0);
         }

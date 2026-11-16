@@ -93,4 +93,9 @@ contract EpsilonV3V4Bridge is ReentrancyGuardTransient {
 
         tokenOut.safeTransfer(recipient, amountOut);
     }
+
+    /// @dev Base supports transient storage; Solady's default keeps the lock in a persistent slot off mainnet.
+    function _useTransientReentrancyGuardOnlyOnMainnet() internal pure override returns (bool) {
+        return false;
+    }
 }

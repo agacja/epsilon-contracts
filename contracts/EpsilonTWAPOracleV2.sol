@@ -26,6 +26,7 @@ interface IUniswapV3Pool {
     function liquidity() external view returns (uint128);
     function token0() external view returns (address);
     function token1() external view returns (address);
+    function fee() external view returns (uint24);
 }
 
 interface IUniswapV3Factory {
@@ -53,6 +54,9 @@ contract EpsilonTWAPOracleV2 is Ownable {
     mapping(bytes32 => address) public pairPoolOverride;
     mapping(bytes32 => uint128) public pairMinLiquidityOverride;
 
+    /// @notice When true only owner-pinned pools (pairPoolOverride) price a pair; discovery is bypassed.
+    bool public pinnedOnly = true;
+
     // ============ EVENTS ============
     event FactoryAdded(address indexed factory, uint256 indexed index);
     event FactoryRemoved(address indexed factory);
@@ -63,6 +67,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
     event PairMinLiquiditySet(address indexed token0, address indexed token1, uint128 minLiq);
     event MinObservationCardinalitySet(uint16 cardinality);
     event MinLiquiditySet(uint128 liquidity);
+    event PinnedOnlySet(bool pinnedOnly);
 
     // ============ ERRORS ============
     // selectors match V1 so the keeper's revert decoder keeps recognizing them
@@ -77,6 +82,9 @@ contract EpsilonTWAPOracleV2 is Ownable {
     error FactoryAlreadyRegistered();
     error FactoryNotRegistered();
     error ZeroAddress();
+    error PoolTokensMismatch();
+    error PoolNotCanonical();
+    error InvalidFeeTier();
 
     constructor(address[] memory initialFactories) {
         _initializeOwner(msg.sender);
@@ -130,8 +138,10 @@ contract EpsilonTWAPOracleV2 is Ownable {
     }
 
     function setFeeTierPreference(uint24[] calldata _feeTiers) external onlyOwner {
+        if (_feeTiers.length == 0 || _feeTiers.length > 16) revert InvalidFeeTier();
         delete feeTierPreference;
         for (uint256 i; i < _feeTiers.length;) {
+            if (_feeTiers[i] == 0 || _feeTiers[i] >= 1_000_000) revert InvalidFeeTier();
             feeTierPreference.push(_feeTiers[i]);
             unchecked { ++i; }
         }
@@ -149,11 +159,37 @@ contract EpsilonTWAPOracleV2 is Ownable {
         emit MinLiquiditySet(_liquidity);
     }
 
+    function setPinnedOnly(bool enabled) external onlyOwner {
+        pinnedOnly = enabled;
+        emit PinnedOnlySet(enabled);
+    }
+
+    /// @dev address(0) unpins. A pin must be a pool of exactly this pair created by a registered factory.
     function setPairPoolOverride(address tokenA, address tokenB, address pool) external onlyOwner {
+        if (tokenA == tokenB) revert PoolTokensMismatch();
         (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
+        if (pool != address(0)) _requireCanonicalPool(pool, token0, token1);
         bytes32 pairKey = keccak256(abi.encodePacked(token0, token1));
         pairPoolOverride[pairKey] = pool;
         emit PairPoolOverrideSet(token0, token1, pool);
+    }
+
+    function _requireCanonicalPool(address pool, address token0, address token1) internal view {
+        if (pool.code.length == 0) revert PoolNotCanonical();
+        IUniswapV3Pool p = IUniswapV3Pool(pool);
+        if (p.token0() != token0 || p.token1() != token1) revert PoolTokensMismatch();
+        uint24 fee = p.fee();
+        address[] memory factoriesArr = _factories.values();
+        for (uint256 i; i < factoriesArr.length;) {
+            if (IUniswapV3Factory(factoriesArr[i]).getPool(token0, token1, fee) == pool) return;
+            unchecked { ++i; }
+        }
+        revert PoolNotCanonical();
+    }
+
+    function pinnedPool(address tokenA, address tokenB) external view returns (address) {
+        (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
+        return pairPoolOverride[keccak256(abi.encodePacked(token0, token1))];
     }
 
     function setPairMinLiquidity(address tokenA, address tokenB, uint128 minLiq) external onlyOwner {
@@ -165,21 +201,24 @@ contract EpsilonTWAPOracleV2 is Ownable {
 
     // ============ CORE: getBestPool ============
 
+    /// @notice The pinned pool; with pinnedOnly an unpinned pair has no pool at all.
     function getBestPool(address tokenIn, address tokenOut) public view returns (address pool) {
         (address token0, address token1) = tokenIn < tokenOut ? (tokenIn, tokenOut) : (tokenOut, tokenIn);
-        bytes32 pairKey = keccak256(abi.encodePacked(token0, token1));
+        pool = pairPoolOverride[keccak256(abi.encodePacked(token0, token1))];
+        if (pool != address(0) || pinnedOnly) return pool;
+        return discoverBestPool(tokenIn, tokenOut);
+    }
 
-        // explicit override always wins — trusted by owner, no liquidity check
-        pool = pairPoolOverride[pairKey];
-        if (pool != address(0)) {
-            return pool;
-        }
+    /// @notice Permissionless ranking by in-range liquidity() across factories x fee tiers. Ignores pins and
+    ///         pinnedOnly; cheap to game, so it only prices pairs while pinnedOnly is off.
+    function discoverBestPool(address tokenIn, address tokenOut) public view returns (address best) {
+        (address token0, address token1) = tokenIn < tokenOut ? (tokenIn, tokenOut) : (tokenOut, tokenIn);
+        bytes32 pairKey = keccak256(abi.encodePacked(token0, token1));
 
         uint128 liqFloor = pairMinLiquidityOverride[pairKey];
         if (liqFloor == 0) liqFloor = minLiquidity;
 
         uint16 minCard = minObservationCardinality;
-        address best;
         uint128 bestLiq;
 
         address[] memory factoriesArr = _factories.values();
@@ -206,8 +245,6 @@ contract EpsilonTWAPOracleV2 is Ownable {
             }
             unchecked { ++f; }
         }
-
-        return best;
     }
 
     function isTWAPAvailable(address tokenIn, address tokenOut) external view returns (bool) {
@@ -359,6 +396,7 @@ contract EpsilonTWAPOracleV2 is Ownable {
             sqrtPriceX96TWAP = sqrtPriceX96Spot;
         }
 
+        if (maxSlippagePpm > PPM_DENOMINATOR) maxSlippagePpm = PPM_DENOMINATOR;
         uint256 twapPrice = _priceFromSqrtX96(sqrtPriceX96TWAP, tokenIn, tokenOut);
         uint256 unitIn = 10 ** IERC20Metadata(tokenIn).decimals();
         uint256 expectedOut = FullMath.mulDiv(amountIn, twapPrice, unitIn);

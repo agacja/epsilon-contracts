@@ -5,6 +5,8 @@ pragma solidity 0.8.28;
 interface IChainlinkAggregator {
     function decimals() external view returns (uint8);
 
+    function description() external view returns (string memory);
+
     function latestRoundData()
         external
         view

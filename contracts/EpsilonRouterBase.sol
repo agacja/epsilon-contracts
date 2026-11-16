@@ -95,6 +95,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     uint256 internal constant TRAIL_INITIALIZED_BIT = 152;
     bytes4 internal constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant MAX_TOKEN_DECIMALS = 36;
+    uint256 internal constant MIN_FULL_FILL_PPM = 980_000;
 
     IPermit2 public immutable PERMIT2;
     IWETH public immutable WETH;
@@ -129,6 +130,9 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     address public aggregationFeeCollector;
 
     uint32 public maxTotalFeePpm = 20_000;
+    /// @dev swap() floor, in ppm, on the fee legs paid to aggregationFeeCollector; 0 = off. Packed with the
+    ///      collector and the total cap, which swap() reads anyway.
+    uint32 public minSwapFeePpm;
 
     mapping(address => bool) public allowedTargets;
     mapping(address => bool) public globalKeepers;
@@ -180,6 +184,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     event AggregationFeeCollectorSet(address indexed collector);
     event MaxTotalFeePpmSet(uint32 ppm);
     event MinExecutionAmountSet(address indexed token, uint256 amount);
+    event MinSwapFeePpmSet(uint32 ppm);
 
     // ───────────────────────── Errors ─────────────────────────
 
@@ -228,6 +233,10 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     error TotalFeeTooHigh();
     error UnsupportedDecimals();
     error DecimalsNotObserved();
+    error SwapFeeTooLow();
+    error OrderTypeUnmatchable();
+    error FloorRequired();
+    error FullFillRequired();
 
     modifier onlyOwnerOrManager() {
         if (msg.sender != owner() && msg.sender != manager) revert NotOwnerOrManager();
@@ -249,6 +258,11 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
 
     receive() external payable {
         if (msg.sender != address(WETH)) revert OnlyWethReceiver();
+    }
+
+    /// @dev Base supports transient storage; Solady's default keeps the lock in a persistent slot off mainnet.
+    function _useTransientReentrancyGuardOnlyOnMainnet() internal pure override returns (bool) {
+        return false;
     }
 
     function _domainNameAndVersion() internal pure override returns (string memory name, string memory version) {
@@ -289,6 +303,22 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
                 || order.makerTraits.isStopLoss()
                 || order.makerTraits.isTrailing()
         ) revert StrictFloorUnmatchable();
+    }
+
+    function _checkMatcherEligible(Order calldata order, bytes32 orderHash, address keeperRecipient, uint256 fillAmount)
+        internal
+        view
+    {
+        MakerTraits traits = order.makerTraits;
+        if (traits.isStopLoss() || traits.isTrailing() || traits.allowMultipleFills() || traits.hasPostHook()) {
+            revert OrderTypeUnmatchable();
+        }
+        address designated = designatedKeeper[orderHash];
+        if (designated != address(0) && designated != keeperRecipient) revert NotDesignatedKeeper();
+        // a bit-invalidator order is spent by any fill and the rest is forfeited: a pull may leave at most the 2% the keeper tolerated
+        if (traits.useBitInvalidator() && fillAmount * PPM_DENOMINATOR < order.amountIn * MIN_FULL_FILL_PPM) {
+            revert FullFillRequired();
+        }
     }
 
     function _matcherDistribute(
@@ -585,6 +615,19 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
             aggregationFee = (amount * aPpm) / PPM_DENOMINATOR;
             protocolFee = (aggregationFee * protocolFeePpm) / PPM_DENOMINATOR;
         }
+    }
+
+    /// @dev Only legs paid to aggregationFeeCollector count: the aggregation leg, and the referral
+    /// leg when its recipient is that same address. The collector itself is exempt (FeeVault conversions).
+    function _checkSwapFeeFloor(address referrer, uint32 rPpm, uint32 aPpm) internal view {
+        uint256 floorPpm = minSwapFeePpm;
+        if (floorPpm == 0) return;
+        address collector = aggregationFeeCollector;
+        if (collector == address(0)) revert SwapFeeTooLow();
+        if (msg.sender == collector) return;
+        uint256 paidPpm = aPpm;
+        if (referrer == collector) paidPpm += rPpm;
+        if (paidPpm < floorPpm) revert SwapFeeTooLow();
     }
 
     function _distributeFees(Order calldata order, uint256 makingAmount, uint256 amountOut) internal returns (uint256 afterFees) {

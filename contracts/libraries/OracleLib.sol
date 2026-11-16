@@ -33,7 +33,7 @@ library OracleLib {
     ) internal view returns (uint256 price, bool degraded) {
         if (primaryVerifier == address(0)) revert PriceVerifierNotSet();
 
-        // soft read: revert = advance to fallbacks, but remember it reverted
+        // soft read: every verifier revert (stale feed, sequencer gate, required pair unpriced) advances to fallbacks as degraded
         try IEpsilonPriceVerifier(primaryVerifier).getPrice(tokenIn, tokenOut, decIn, decOut) returns (uint256 p) {
             price = p;
         } catch {

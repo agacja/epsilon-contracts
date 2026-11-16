@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
-import {EpsilonRouterBase} from "./EpsilonRouterBase.sol";
-
 import {TraitsLib, MakerTraits} from "./libraries/TraitsLib.sol";
 import {Order} from "./OrderTypes.sol";
 
@@ -21,6 +19,7 @@ interface IEpsilonRouter {
     function globalKeepers(address keeper) external view returns (bool);
     function matchingFeePpm() external view returns (uint32);
     function maxKeeperFeePpm() external view returns (uint32);
+    function matcherFloorOut(Order calldata order, uint256 fillAmount) external view returns (uint256 required);
 
     function matcherPullLeg(
         Order calldata order,
@@ -45,7 +44,11 @@ interface IEpsilonRouter {
 
 /// @title EpsilonMatcher
 /// @notice CoW-style P2P matching; must be allowlisted via router.setAuthorizedMatcher.
-/// @dev Router owns invalidation, signatures, oracle readiness and fee distribution.
+/// @dev Router owns invalidation, signatures, oracle readiness, order-type eligibility and fee distribution.
+/// The matcher is the only party that sees both amounts, so it enforces what each maker receives, net of the
+/// counter leg's keeper, referral and protocol fees: at least the signed floor (pro rata for a partial fill, within
+/// the maker's slippage) and, in a pair, the maker's slippage against the oracle clearing price. A pair clears only
+/// at an integer oracle price of at least MIN_CLEARING_PRICE, so truncating it loses at most 1 ppm.
 contract EpsilonMatcher {
     using TraitsLib for MakerTraits;
 
@@ -53,6 +56,9 @@ contract EpsilonMatcher {
 
     // PPM (1e6) denominator — must match EpsilonRouter.PPM_DENOMINATOR.
     uint256 private constant PPM_DENOMINATOR = 1_000_000;
+
+    // Smallest integer oracle price a pair may clear at: truncating the price loses at most 1 / price (1 ppm here).
+    uint256 private constant MIN_CLEARING_PRICE = 1_000_000;
 
     /// @notice Per-leg DEX overflow routing. Empty `routes.targets` = no overflow for this leg.
     struct OverflowRoute {
@@ -74,6 +80,18 @@ contract EpsilonMatcher {
         uint256 clearingPrice
     );
     event RingMatched(bytes32 indexed ringId, address indexed keeper, uint256 numOrders);
+    /// @dev One per maker leg, emitted before OrdersMatched. amountIn is pulled from the maker and the three fees are
+    /// charged on it, in tokenIn; amountOut is the counter leg's gross pull, what the maker is owed before that leg's fees.
+    event MatchedFill(
+        bytes32 indexed orderHash,
+        address indexed maker,
+        address indexed keeper,
+        uint256 amountIn,
+        uint256 amountOut,
+        uint256 keeperFee,
+        uint256 referralFee,
+        uint256 protocolFee
+    );
 
     error NotKeeper();
     error SwapWithZeroAmount();
@@ -84,6 +102,9 @@ contract EpsilonMatcher {
     error RingPriceUnfair();
     error InvalidAmount();
     error DuplicateOrder();
+    error InsufficientOutput();
+    error PairPriceUnfair();
+    error PricePrecisionTooLow();
 
     modifier onlyKeeper() {
         if (!ROUTER.globalKeepers(msg.sender)) revert NotKeeper();
@@ -126,9 +147,78 @@ contract EpsilonMatcher {
                 unchecked { minAcceptable = (outputAmounts[i] * (PPM_DENOMINATOR - maxSlippage)) / PPM_DENOMINATOR; }
                 if (netReceived < minAcceptable) revert RingPriceUnfair();
             }
+            _enforceFloorAndEmit(orders[i], hashes[i], amounts[i], amounts[next], netReceived, keeperFeePpm);
             emit OrdersMatched(hashes[i], hashes[next], msg.sender, amounts[i], amounts[next], 0);
             unchecked { ++i; }
         }
+    }
+
+    function _legFees(Order calldata order, uint256 amount, uint32 keeperFeePpm)
+        private
+        view
+        returns (uint256 kFee, uint256 rFee, uint256 pFee)
+    {
+        uint256 rPpm = order.referrer == address(0) ? 0 : order.referralFeePpm;
+        uint256 matchingFee = ROUTER.matchingFeePpm();
+        unchecked {
+            kFee = (amount * keeperFeePpm) / PPM_DENOMINATOR;
+            rFee = (amount * rPpm) / PPM_DENOMINATOR;
+            pFee = ((kFee + rFee) * matchingFee) / PPM_DENOMINATOR;
+        }
+    }
+
+    function _enforceFloorAndEmit(
+        Order calldata order,
+        bytes32 orderHash,
+        uint256 fill,
+        uint256 grossOut,
+        uint256 netReceived,
+        uint32 keeperFeePpm
+    ) private {
+        if (netReceived < ROUTER.matcherFloorOut(order, fill)) revert InsufficientOutput();
+        (uint256 kFee, uint256 rFee, uint256 pFee) = _legFees(order, fill, keeperFeePpm);
+        emit MatchedFill(orderHash, order.maker, msg.sender, fill, grossOut, kFee, rFee, pFee);
+    }
+
+    function _settleMaker(
+        Order calldata order,
+        Order calldata counter,
+        uint256 fill,
+        uint256 counterFill,
+        uint32 keeperFeePpm
+    ) private {
+        (uint256 kFee, uint256 rFee, uint256 pFee) = _legFees(counter, counterFill, keeperFeePpm);
+        uint256 netReceived;
+        unchecked { netReceived = counterFill - kFee - rFee - pFee; }
+        uint256 maxSlippage = order.makerTraits.maxSlippagePpm();
+        if (maxSlippage == 0) maxSlippage = _legFeePpm(counter, keeperFeePpm);
+        if (maxSlippage < PPM_DENOMINATOR) {
+            uint256 minAcceptable;
+            unchecked { minAcceptable = (counterFill * (PPM_DENOMINATOR - maxSlippage)) / PPM_DENOMINATOR; }
+            if (netReceived < minAcceptable) revert PairPriceUnfair();
+        }
+        _enforceFloorAndEmit(order, ROUTER.hashOrder(order), fill, counterFill, netReceived, keeperFeePpm);
+    }
+
+    function _legFeePpm(Order calldata counter, uint32 keeperFeePpm) private view returns (uint256 totalFeePpm) {
+        uint256 rPpm = counter.referrer == address(0) ? 0 : counter.referralFeePpm;
+        uint256 matchingFee = ROUTER.matchingFeePpm();
+        unchecked {
+            totalFeePpm = keeperFeePpm + rPpm + ((keeperFeePpm + rPpm) * matchingFee + PPM_DENOMINATOR - 1) / PPM_DENOMINATOR;
+        }
+    }
+
+    function _settlePair(
+        Order calldata sellOrder,
+        Order calldata buyOrder,
+        uint256 amountA,
+        uint256 amountB,
+        uint256 oraclePrice,
+        uint32 keeperFeePpm
+    ) private {
+        if (oraclePrice < MIN_CLEARING_PRICE) revert PricePrecisionTooLow();
+        _settleMaker(sellOrder, buyOrder, amountA, amountB, keeperFeePpm);
+        _settleMaker(buyOrder, sellOrder, amountB, amountA, keeperFeePpm);
     }
 
     function _callMatcherPullLeg(
@@ -197,6 +287,7 @@ contract EpsilonMatcher {
 
         _callMatcherPullLeg(buyOrder, buySig, amountB, sellRecv, msg.sender, keeperFeePpm);
 
+        _settlePair(sellOrder, buyOrder, matchAmountA, amountB, oraclePrice, keeperFeePpm);
         emit OrdersMatched(ROUTER.hashOrder(sellOrder), ROUTER.hashOrder(buyOrder), msg.sender, matchAmountA, amountB, oraclePrice);
     }
 
@@ -250,6 +341,7 @@ contract EpsilonMatcher {
 
         _callMatcherPullLeg(buy, buySig, amtB, sellRecv, msg.sender, keeperFeePpm);
 
+        _settlePair(sellOrder, buy, amtA, amtB, oraclePrice, keeperFeePpm);
         emit OrdersMatched(ROUTER.hashOrder(sellOrder), ROUTER.hashOrder(buy), msg.sender, amtA, amtB, oraclePrice);
     }
 

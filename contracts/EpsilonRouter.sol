@@ -301,6 +301,16 @@ contract EpsilonRouter is EpsilonRouterBase {
         _delegateExecution();
     }
 
+    /// @notice Least a matcher must pay the maker's receiver for a fill of `fillAmount`: the signed floor pro rata,
+    /// less the maker's slippage. The arithmetic of `_enforceQuoteBoundedTrigger`, applied to the net amount.
+    function matcherFloorOut(Order calldata order, uint256 fillAmount) external view returns (uint256 required) {
+        if (order.triggerAmountOut == 0) revert FloorRequired();
+        uint256 slippage = _effectiveSlippage(order);
+        if (slippage > MAX_EFFECTIVE_SLIPPAGE_PPM) slippage = MAX_EFFECTIVE_SLIPPAGE_PPM;
+        uint256 perSlice = FullMath.mulDivRoundingUp(fillAmount, order.triggerAmountOut, order.amountIn);
+        required = FullMath.mulDivRoundingUp(perSlice, PPM_DENOMINATOR - slippage, PPM_DENOMINATOR);
+    }
+
     function cancelOrder(MakerTraits makerTraits, bytes32 orderHash) public {
         if (makerTraits.useBitInvalidator()) {
             uint256 inv;
@@ -431,6 +441,13 @@ contract EpsilonRouter is EpsilonRouterBase {
     function setAggregationFeeCollector(address collector) external onlyOwnerOrManager { aggregationFeeCollector = collector; emit AggregationFeeCollectorSet(collector); }
 
     function setMaxTotalFeePpm(uint32 ppm) external onlyOwnerOrManager { if (ppm > 100_000) revert FeeTooHigh(); maxTotalFeePpm = ppm; emit MaxTotalFeePpmSet(ppm); }
+
+    function setMinSwapFeePpm(uint32 ppm) external onlyOwnerOrManager {
+        if (ppm > maxTotalFeePpm) revert FeeTooHigh();
+        if (ppm != 0 && aggregationFeeCollector == address(0)) revert ZeroAddress();
+        minSwapFeePpm = ppm;
+        emit MinSwapFeePpmSet(ppm);
+    }
 
     function setMinExecutionValue(uint256 value) external onlyOwnerOrManager { minExecutionValue = value; }
 

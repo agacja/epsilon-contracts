@@ -8,6 +8,7 @@ import {IERC20Metadata} from "openzeppelin-contracts/contracts/token/ERC20/exten
 interface IEpsilonTWAPOracle {
     /// @dev Non-reverting variant. Returns 0 when the price is unavailable.
     function tryGetTWAPPrice(address tokenIn, address tokenOut) external view returns (uint256 price);
+    function tryGetTWAPPriceWithPool(address tokenIn, address tokenOut) external view returns (uint256 price, address pool);
 }
 
 /// @title EpsilonOracleComposer
@@ -17,6 +18,8 @@ contract EpsilonOracleComposer is Ownable {
 
     // PPM (1e6) denominator — matches EpsilonRouter (1 bps = 100 ppm).
     uint256 private constant PPM_DENOMINATOR = 1_000_000;
+
+    uint256 private constant PROBE_GAS = 300_000;
 
     /// @notice Owner-mutable so the composer can follow a TWAP oracle migration.
     IEpsilonTWAPOracle public twapOracle;
@@ -34,6 +37,9 @@ contract EpsilonOracleComposer is Ownable {
     /// @notice Per-pair pinned intermediate; when set, only it is tried.
     mapping(bytes32 => address) public pairIntermediateOverride;
 
+    /// @notice Composed prices below this many tokenOut units per whole tokenIn carry under three significant digits and are treated as unpriced.
+    uint256 public constant MIN_COMPOSED_PRICE = 100;
+
     /// @notice Extra slippage for composed prices (two-hop error compounds); cap 5%.
     uint32 public derivedPriceSlippagePpmBonus = 5_000; // 50 bps
 
@@ -46,6 +52,7 @@ contract EpsilonOracleComposer is Ownable {
     error ZeroAddress();
     error InvalidSlippageBonus();
     error UnsupportedIntermediate();
+    error InvalidOracle();
 
     constructor(address _twapOracle, address _intermediate0, address _intermediate1, address _intermediate2) {
         _initializeOwner(msg.sender);
@@ -66,8 +73,17 @@ contract EpsilonOracleComposer is Ownable {
 
     function setTWAPOracle(address _twapOracle) external onlyOwner {
         if (_twapOracle == address(0)) revert ZeroAddress();
+        if (!_answers(_twapOracle)) revert InvalidOracle();
         twapOracle = IEpsilonTWAPOracle(_twapOracle);
         emit TWAPOracleSet(_twapOracle);
+    }
+
+    /// @dev The new oracle needs code and a complete answer to a representative read.
+    function _answers(address target) private view returns (bool ok) {
+        if (target.code.length == 0) return false;
+        bytes memory ret;
+        (ok, ret) = target.staticcall{gas: PROBE_GAS}(abi.encodeCall(IEpsilonTWAPOracle.tryGetTWAPPrice, (address(1), address(2))));
+        return ok && ret.length == 32;
     }
 
     function setPairIntermediateOverride(address tokenA, address tokenB, address intermediate) external onlyOwner {
@@ -124,6 +140,36 @@ contract EpsilonOracleComposer is Ownable {
         return (0, address(0));
     }
 
+    /// @notice getDerivedPrice plus `degraded`: no path priced, but a leg's pool exists and cannot be read now.
+    function getDerivedPriceStatus(address tokenIn, address tokenOut)
+        external
+        view
+        returns (uint256 price, address intermediate, bool degraded)
+    {
+        (price, intermediate) = this.getDerivedPrice(tokenIn, tokenOut);
+        if (price != 0) return (price, intermediate, false);
+        if (tokenIn == tokenOut) return (0, address(0), false);
+        (address t0, address t1) = _sortTokens(tokenIn, tokenOut);
+        address pinned = pairIntermediateOverride[keccak256(abi.encodePacked(t0, t1))];
+        if (pinned != address(0)) {
+            if (pinned == tokenIn || pinned == tokenOut) return (0, address(0), false);
+            return (0, address(0), _legBroken(tokenIn, pinned, tokenOut));
+        }
+        address[3] memory mids = [intermediate0, intermediate1, intermediate2];
+        for (uint256 i; i < 3; ++i) {
+            address m = mids[i];
+            if (m != address(0) && m != tokenIn && m != tokenOut && _legBroken(tokenIn, m, tokenOut)) return (0, address(0), true);
+        }
+    }
+
+    /// @dev A leg whose pool exists but prices 0 right now (configured-but-broken, not unpriced).
+    function _legBroken(address tokenIn, address mid, address tokenOut) internal view returns (bool) {
+        (uint256 p1, address pool1) = twapOracle.tryGetTWAPPriceWithPool(tokenIn, mid);
+        if (p1 == 0) return pool1 != address(0);
+        (uint256 p2, address pool2) = twapOracle.tryGetTWAPPriceWithPool(mid, tokenOut);
+        return p2 == 0 && pool2 != address(0);
+    }
+
     /// @notice Off-chain inspector for the chosen intermediate.
     function preferredIntermediate(address tokenIn, address tokenOut) external view returns (address) {
         ( , address inter) = this.getDerivedPrice(tokenIn, tokenOut);
@@ -146,7 +192,8 @@ contract EpsilonOracleComposer is Ownable {
         if (pMidToB == 0) return 0;
 
         // (mid per tokenIn) × (tokenOut per mid) ÷ unit(mid)
-        return FullMath.mulDiv(pAtoMid, pMidToB, 10 ** interDecimals);
+        uint256 composed = FullMath.mulDiv(pAtoMid, pMidToB, 10 ** interDecimals);
+        return composed < MIN_COMPOSED_PRICE ? 0 : composed;
     }
 
     /// @dev Returns 0 for an unregistered address, making _compose return 0 (no path).

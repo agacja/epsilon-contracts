@@ -29,6 +29,9 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
     error ZeroAddress();
     error ContractPaused();
     error EpochOverdrawn();
+    error EpochUnderfunded();
+    error EpochOverfunded();
+    error EpochAlreadyFunded();
     error AlreadyRecovered();
     error RenounceDisabled();
     error ZeroAmount();
@@ -41,11 +44,12 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
         uint64 claimableAt;
         /// @dev One-shot guard for recoverExpired (packs into the slot above).
         bool recovered;
-        /// @dev Funding commitment (Σ leaf amounts); claims capped at it.
+        /// @dev Funding commitment (Σ leaf amounts); claims plus attributed funding never exceed it.
         uint256 total;
         /// @dev Running Σ of successfully claimed amounts (cap accounting).
         uint256 claimedTotal;
-        /// @dev Attributed via fund(), net of claims; recoverExpired returns exactly this.
+        /// @dev Attributed via fund(), net of claims. Claims draw on this alone and
+        /// recoverExpired returns exactly this.
         uint256 funded;
     }
 
@@ -108,17 +112,19 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
     // ROOT LIFECYCLE
     // ============================================================
 
-    /// @notice Post or, within the delay window, correct an epoch root; then immutable.
+    /// @notice Post or, within the delay window and until the epoch is funded, correct an
+    /// epoch root; then immutable. A funded root is frozen: funding is attributed to the
+    /// root it was verified against, and only the owner's voidRoot can release it.
     function postRoot(uint256 epochId, bytes32 root, uint64 claimDeadline, uint256 totalUsdg)
         external
         onlyRootPoster
     {
         if (root == bytes32(0)) revert InvalidRoot();
         Epoch storage e = epochs[epochId];
-        if (e.merkleRoot != bytes32(0) && block.timestamp >= e.claimableAt) {
-            revert RootAlreadyClaimable();
+        if (e.merkleRoot != bytes32(0)) {
+            if (block.timestamp >= e.claimableAt) revert RootAlreadyClaimable();
+            if (e.funded != 0) revert EpochAlreadyFunded();
         }
-        // replacement gets a fresh window; nothing claimed yet, so replacing total is sound
         uint64 claimableAt = SafeCastLib.toUint64(block.timestamp + rootDelay);
         if (claimDeadline != 0 && claimDeadline <= claimableAt) revert InvalidDeadline();
         e.merkleRoot = root;
@@ -144,11 +150,16 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
     // ============================================================
 
     /// @notice Attribute USDG to an epoch (permissionless; pulled from the caller).
+    /// @dev Reverts unless the epoch can still pay out what it receives (root posted, claim
+    /// window open, room under its commitment), so a mistyped epochId cannot strand USDG.
+    /// The first funding freezes the posted root (see postRoot).
     function fund(uint256 epochId, uint256 usdgAmount) external nonReentrant {
         if (usdgAmount == 0) revert ZeroAmount();
         Epoch storage e = epochs[epochId];
-        // root must exist so a fat-fingered epochId cannot strand attribution
         if (e.merkleRoot == bytes32(0)) revert RootNotPosted();
+        uint64 deadline = e.claimDeadline;
+        if (deadline != 0 && block.timestamp > deadline) revert ClaimWindowClosed();
+        if (usdgAmount > e.total - e.claimedTotal - e.funded) revert EpochOverfunded();
         USDG.safeTransferFrom(msg.sender, address(this), usdgAmount);
         e.funded += usdgAmount;
         reserved += usdgAmount;
@@ -190,19 +201,15 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
         if (claimed[epochId][leaf]) revert AlreadyClaimed();
         if (!MerkleProofLib.verifyCalldata(proof, root, leaf)) revert InvalidProof();
 
-        // per-epoch solvency: Σ claims ≤ total, so no claiming other epochs' backing
         uint256 newClaimedTotal = e.claimedTotal + usdgAmount;
         if (newClaimedTotal > e.total) revert EpochOverdrawn();
+        // a claim may only spend what was attributed to its own epoch, never another
+        // epoch's reservation or the unattributed surplus
+        uint256 funded = e.funded;
+        if (usdgAmount > funded) revert EpochUnderfunded();
         e.claimedTotal = newClaimedTotal;
-
-        // claims consume the epoch's own funded first, keeping funded/reserved exact
-        uint256 fromFunded = usdgAmount > e.funded ? e.funded : usdgAmount;
-        if (fromFunded > 0) {
-            unchecked {
-                e.funded -= fromFunded;
-                reserved -= fromFunded;
-            }
-        }
+        e.funded = funded - usdgAmount;
+        reserved -= usdgAmount;
 
         claimed[epochId][leaf] = true;
         if (usdgAmount > 0) USDG.safeTransfer(account, usdgAmount);
@@ -280,5 +287,10 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
     /// @notice Disabled: an ownerless distributor could never unpause or recover.
     function renounceOwnership() public payable override {
         revert RenounceDisabled();
+    }
+
+    /// @dev Base supports transient storage; Solady's default keeps the lock in a persistent slot off mainnet.
+    function _useTransientReentrancyGuardOnlyOnMainnet() internal pure override returns (bool) {
+        return false;
     }
 }
