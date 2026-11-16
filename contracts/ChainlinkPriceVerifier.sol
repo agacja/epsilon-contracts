@@ -503,14 +503,14 @@ contract ChainlinkPriceVerifier is Ownable {
     }
 
     function getOracleForPair(address tokenIn, address tokenOut) external view returns (
-        bool hasRedstone, // PORT: name kept for ABI compat — now "hasChainlink"
+        bool hasChainlink,
         bool hasTWAP,
-        bool willUseRedstone,
+        bool willUseChainlink,
         bool willUseTWAP
     ) {
-        hasRedstone = _hasChainlinkFeed(tokenIn, tokenOut);
+        hasChainlink = _hasChainlinkFeed(tokenIn, tokenOut);
         hasTWAP = _hasTWAPOracle(tokenIn, tokenOut);
-        (willUseRedstone, willUseTWAP) = _selectOracle(tokenIn, tokenOut);
+        (willUseChainlink, willUseTWAP) = _selectOracle(tokenIn, tokenOut);
     }
 
     /// @notice 0=none, 1=Chainlink direct, 2=TWAP direct, 3=composed.
