@@ -48,7 +48,8 @@ interface IEpsilonRouter {
 /// The matcher is the only party that sees both amounts, so it enforces what each maker receives, net of the
 /// counter leg's keeper, referral and protocol fees: at least the signed floor (pro rata for a partial fill, within
 /// the maker's slippage) and, in a pair, the maker's slippage against the oracle clearing price. A pair clears only
-/// at an integer oracle price of at least MIN_CLEARING_PRICE, so truncating it loses at most 1 ppm.
+/// at an integer oracle price of at least MIN_CLEARING_PRICE, so truncating it loses at most 1 ppm; a ring leg is
+/// measured against its own-direction price, which must be at least MIN_RING_LEG_PRICE.
 contract EpsilonMatcher {
     using TraitsLib for MakerTraits;
 
@@ -59,6 +60,9 @@ contract EpsilonMatcher {
 
     // Smallest integer oracle price a pair may clear at: truncating the price loses at most 1 / price (1 ppm here).
     uint256 private constant MIN_CLEARING_PRICE = 1_000_000;
+
+    // Smallest own-direction integer oracle price of a ring leg; equals the router's COARSE_PRICE_BELOW.
+    uint256 private constant MIN_RING_LEG_PRICE = 1_000;
 
     /// @notice Per-leg DEX overflow routing. Empty `routes.targets` = no overflow for this leg.
     struct OverflowRoute {
@@ -377,6 +381,7 @@ contract EpsilonMatcher {
             uint256 prev = (i + n - 1) % n;
             address prevReceiver = orders[prev].receiver != address(0) ? orders[prev].receiver : orders[prev].maker;
             (, uint256 oraclePrice) = _callMatcherPullLeg(orders[i], signatures[i], amounts[i], prevReceiver, msg.sender, keeperFeePpm);
+            if (oraclePrice < MIN_RING_LEG_PRICE) revert PricePrecisionTooLow();
             oraclePrices[i] = oraclePrice;
 
             uint256 decimalsIn = 10 ** IERC20Metadata(orders[i].tokenIn).decimals();
@@ -437,6 +442,7 @@ contract EpsilonMatcher {
                 p.overflows[i].routes,
                 keeperFeePpm
             );
+            if (oraclePrice < MIN_RING_LEG_PRICE) revert PricePrecisionTooLow();
 
             uint256 decimalsIn = 10 ** IERC20Metadata(orders[i].tokenIn).decimals();
             outputAmounts[i] = (p.ringAmounts[i] * oraclePrice) / decimalsIn;

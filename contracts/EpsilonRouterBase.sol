@@ -96,6 +96,9 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     bytes4 internal constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant MAX_TOKEN_DECIMALS = 36;
     uint256 internal constant MIN_FULL_FILL_PPM = 980_000;
+    /// @dev A scalar price under this has fewer than four significant digits; stop triggers and the surplus
+    ///      reference of a composed pair then use its amount-aware quote.
+    uint256 internal constant COARSE_PRICE_BELOW = 1_000;
 
     IPermit2 public immutable PERMIT2;
     IWETH public immutable WETH;
@@ -465,18 +468,21 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         if (order.triggerPrice == 0) return true;
         uint256 band = (order.triggerPrice * triggerTolerancePpm) / PPM_DENOMINATOR;
         if (order.makerTraits.isStopLoss()) {
-            // A low integer price can round across a stop threshold (4.7 -> 4).
-            if (currentPrice < 100) {
-                uint8 decIn = uint8(_decimalsCommitted(order.tokenIn));
-                (uint256 roundedUp, bool available) = OracleLib.composedQuote(
-                    priceVerifier, order.tokenIn, order.tokenOut, 10 ** uint256(decIn), decIn, true
-                );
-                if (available) return roundedUp <= order.triggerPrice + band;
-            }
-            return currentPrice <= order.triggerPrice + band;
+            return _stopReference(order, currentPrice) <= order.triggerPrice + band;
         } else {
             return currentPrice + band >= order.triggerPrice;
         }
+    }
+
+    /// @dev Price a stop-side trigger is compared with. A coarse scalar reads up to one whole unit under the
+    ///      real price (4.7 as 4) and would trigger early, so a composed pair uses its quote for one whole
+    ///      tokenIn, rounded up. Other sources and an unreadable quote keep the scalar.
+    function _stopReference(Order calldata order, uint256 currentPrice) internal view returns (uint256) {
+        if (currentPrice >= COARSE_PRICE_BELOW) return currentPrice;
+        uint8 decIn = uint8(_decimalsCommitted(order.tokenIn));
+        (uint256 roundedUp, bool available) =
+            OracleLib.composedQuote(priceVerifier, order.tokenIn, order.tokenOut, 10 ** uint256(decIn), decIn, true);
+        return available ? roundedUp : currentPrice;
     }
 
     function _orderPairDecimals(Order calldata order) internal returns (uint8 decIn, uint8 decOut) {
@@ -687,10 +693,10 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
             return (amountOut, 0);
         }
         uint256 expectedOut = (amountToSwap * oraclePrice) / (10 ** _decimalsCommitted(order.tokenIn));
-        if (oraclePrice < 100) {
+        if (oraclePrice < COARSE_PRICE_BELOW) {
             bool available;
             (expectedOut, available) = OracleLib.composedQuote(
-                priceVerifier, order.tokenIn, order.tokenOut, amountToSwap, uint8(_decimalsCommitted(order.tokenIn)), false
+                priceVerifier, order.tokenIn, order.tokenOut, amountToSwap, uint8(_decimalsCommitted(order.tokenIn)), true
             );
             if (!available) return (amountOut, 0);
         }

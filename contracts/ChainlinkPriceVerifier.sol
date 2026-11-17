@@ -442,13 +442,13 @@ contract ChainlinkPriceVerifier is Ownable {
         }
 
         if (address(oracleComposer) != address(0)) {
-            (uint256 expectedOut, address intermediate) = oracleComposer.getDerivedQuote(tokenIn, tokenOut, amountIn, decIn, false);
+            (uint256 expectedOut, address intermediate) = oracleComposer.getDerivedQuote(tokenIn, tokenOut, amountIn, decIn, true);
             if (intermediate != address(0)) {
                 uint32 bonus = oracleComposer.derivedPriceSlippagePpmBonus();
                 uint256 effectiveSlippage = maxSlippage + bonus;
                 if (effectiveSlippage > PPM_DENOMINATOR) effectiveSlippage = PPM_DENOMINATOR;
 
-                uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - effectiveSlippage, PPM_DENOMINATOR);
+                uint256 minAcceptable = FullMath.mulDivRoundingUp(expectedOut, PPM_DENOMINATOR - effectiveSlippage, PPM_DENOMINATOR);
                 if (amountOut < minAcceptable) revert SlippageTooHigh();
                 return;
             }

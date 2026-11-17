@@ -183,7 +183,7 @@ contract EpsilonRouter is EpsilonRouterBase {
         }
             uint256 trailBand = (triggerPrice * triggerTolerancePpm) / PPM_DENOMINATOR;
         if (currentPrice > 0) {
-            if (currentPrice > triggerPrice + trailBand) revert OrderNotReady();
+            if (_stopReference(order, currentPrice) > triggerPrice + trailBand) revert OrderNotReady();
         }
 
         uint256 makingAmount = order.amountIn;
