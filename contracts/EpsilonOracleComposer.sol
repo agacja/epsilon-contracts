@@ -37,9 +37,6 @@ contract EpsilonOracleComposer is Ownable {
     /// @notice Per-pair pinned intermediate; when set, only it is tried.
     mapping(bytes32 => address) public pairIntermediateOverride;
 
-    /// @notice Composed prices below this many tokenOut units per whole tokenIn carry under three significant digits and are treated as unpriced.
-    uint256 public constant MIN_COMPOSED_PRICE = 100;
-
     /// @notice Extra slippage for composed prices (two-hop error compounds); cap 5%.
     uint32 public derivedPriceSlippagePpmBonus = 5_000; // 50 bps
 
@@ -114,30 +111,36 @@ contract EpsilonOracleComposer is Ownable {
         view
         returns (uint256 price, address intermediate)
     {
-        if (tokenIn == tokenOut) return (0, address(0));
+        (price, intermediate,,) = _derive(tokenIn, tokenOut);
+    }
+
+    function _derive(address tokenIn, address tokenOut)
+        internal view returns (uint256 price, address intermediate, uint256 first, uint256 second)
+    {
+        if (tokenIn == tokenOut) return (0, address(0), 0, 0);
 
         (address t0, address t1) = _sortTokens(tokenIn, tokenOut);
         address pinned = pairIntermediateOverride[keccak256(abi.encodePacked(t0, t1))];
         if (pinned != address(0)) {
-            if (pinned == tokenIn || pinned == tokenOut) return (0, address(0));
+            if (pinned == tokenIn || pinned == tokenOut) return (0, address(0), 0, 0);
             uint8 d = _decimalsFor(pinned);
-            uint256 p = _compose(tokenIn, pinned, tokenOut, d);
-            return p > 0 ? (p, pinned) : (uint256(0), address(0));
+            (price, first, second) = _compose(tokenIn, pinned, tokenOut, d);
+            return (price, price > 0 ? pinned : address(0), first, second);
         }
 
         if (intermediate0 != address(0) && intermediate0 != tokenIn && intermediate0 != tokenOut) {
-            uint256 p = _compose(tokenIn, intermediate0, tokenOut, _decimals0);
-            if (p > 0) return (p, intermediate0);
+            (price, first, second) = _compose(tokenIn, intermediate0, tokenOut, _decimals0);
+            if (price > 0) return (price, intermediate0, first, second);
         }
         if (intermediate1 != address(0) && intermediate1 != tokenIn && intermediate1 != tokenOut) {
-            uint256 p = _compose(tokenIn, intermediate1, tokenOut, _decimals1);
-            if (p > 0) return (p, intermediate1);
+            (price, first, second) = _compose(tokenIn, intermediate1, tokenOut, _decimals1);
+            if (price > 0) return (price, intermediate1, first, second);
         }
         if (intermediate2 != address(0) && intermediate2 != tokenIn && intermediate2 != tokenOut) {
-            uint256 p = _compose(tokenIn, intermediate2, tokenOut, _decimals2);
-            if (p > 0) return (p, intermediate2);
+            (price, first, second) = _compose(tokenIn, intermediate2, tokenOut, _decimals2);
+            if (price > 0) return (price, intermediate2, first, second);
         }
-        return (0, address(0));
+        return (0, address(0), 0, 0);
     }
 
     /// @notice getDerivedPrice plus `degraded`: no path priced, but a leg's pool exists and cannot be read now.
@@ -176,24 +179,44 @@ contract EpsilonOracleComposer is Ownable {
         return inter;
     }
 
+    /// @notice Quote the actual input amount through the same path as getDerivedPrice.
+    /// @dev Do not multiply the rounded per-whole-token price by amountIn: e.g. 4.7 cbBTC
+    /// units per ALB would become 4 and understate the output of every larger trade.
+    /// The intermediate identifies a priced path even when a dust amount rounds to zero.
+    /// decIn is committed by the caller, as in the verifier's settlement entry points.
+    function getDerivedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, bool roundUp)
+        external view returns (uint256 amountOut, address intermediate)
+    {
+        uint256 first;
+        uint256 second;
+        (, intermediate, first, second) = _derive(tokenIn, tokenOut);
+        if (intermediate == address(0)) return (0, address(0));
+        uint256 unitIn = 10 ** uint256(decIn);
+        uint256 unitMid = 10 ** _decimalsFor(intermediate);
+        if (roundUp) {
+            uint256 amountMid = FullMath.mulDivRoundingUp(amountIn, first, unitIn);
+            amountOut = FullMath.mulDivRoundingUp(amountMid, second, unitMid);
+        } else {
+            uint256 amountMid = FullMath.mulDiv(amountIn, first, unitIn);
+            amountOut = FullMath.mulDiv(amountMid, second, unitMid);
+        }
+    }
+
     // ============ INTERNAL ============
 
     function _compose(address tokenIn, address intermediate, address tokenOut, uint8 interDecimals)
         internal
         view
-        returns (uint256)
+        returns (uint256 price, uint256 first, uint256 second)
     {
         IEpsilonTWAPOracle oracle = twapOracle;
+        first = oracle.tryGetTWAPPrice(tokenIn, intermediate);
+        if (first == 0) return (0, 0, 0);
+        second = oracle.tryGetTWAPPrice(intermediate, tokenOut);
+        if (second == 0) return (0, 0, 0);
 
-        uint256 pAtoMid = oracle.tryGetTWAPPrice(tokenIn, intermediate);
-        if (pAtoMid == 0) return 0;
-
-        uint256 pMidToB = oracle.tryGetTWAPPrice(intermediate, tokenOut);
-        if (pMidToB == 0) return 0;
-
-        // (mid per tokenIn) × (tokenOut per mid) ÷ unit(mid)
-        uint256 composed = FullMath.mulDiv(pAtoMid, pMidToB, 10 ** interDecimals);
-        return composed < MIN_COMPOSED_PRICE ? 0 : composed;
+        // Keep the legacy public price and signed trigger units unchanged.
+        price = FullMath.mulDiv(first, second, 10 ** interDecimals);
     }
 
     /// @dev Returns 0 for an unregistered address, making _compose return 0 (no path).

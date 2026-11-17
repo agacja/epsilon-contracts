@@ -19,6 +19,8 @@ interface IEpsilonOracleComposer {
     function getDerivedPrice(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate);
     function getDerivedPriceStatus(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate, bool degraded);
     function derivedPriceSlippagePpmBonus() external view returns (uint32);
+    function getDerivedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, bool roundUp)
+        external view returns (uint256 amountOut, address intermediate);
 }
 
 /// @title  ChainlinkPriceVerifier
@@ -128,6 +130,9 @@ contract ChainlinkPriceVerifier is Ownable {
                     !_answers(_composer, abi.encodeCall(IEpsilonOracleComposer.derivedPriceSlippagePpmBonus, ()), PROBE_GAS, 1)
                         || !_answers(
                             _composer, abi.encodeCall(IEpsilonOracleComposer.getDerivedPriceStatus, (address(1), address(2))), PROBE_GAS, 3
+                        )
+                        || !_answers(
+                            _composer, abi.encodeCall(IEpsilonOracleComposer.getDerivedQuote, (address(1), address(2), 1, 18, false)), PROBE_GAS, 2
                         )
                 )
         ) revert InvalidOracle();
@@ -310,6 +315,17 @@ contract ChainlinkPriceVerifier is Ownable {
 
     // ============ PRICE ============
 
+    /// @notice Amount-aware composed TWAP quote, or intermediate=0 when a direct source wins.
+    /// @dev Used for settlement references without changing the legacy signed price units.
+    function getComposedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, bool roundUp)
+        external view returns (uint256 amountOut, address intermediate)
+    {
+        _requireSequencerUp();
+        (bool chainlink, bool twap) = _selectOracle(tokenIn, tokenOut);
+        if (chainlink || twap || address(oracleComposer) == address(0)) return (0, address(0));
+        return oracleComposer.getDerivedQuote(tokenIn, tokenOut, amountIn, decIn, roundUp);
+    }
+
     /// @dev degraded: pair HAS a configured source that is unreadable right now
     ///      — distinct from unconfigured, which returns (0, false).
     function _resolvePriceDetailed(address tokenIn, address tokenOut, uint8 decimalsOut)
@@ -426,14 +442,12 @@ contract ChainlinkPriceVerifier is Ownable {
         }
 
         if (address(oracleComposer) != address(0)) {
-            (uint256 derivedPrice, ) = oracleComposer.getDerivedPrice(tokenIn, tokenOut);
-            if (derivedPrice > 0) {
+            (uint256 expectedOut, address intermediate) = oracleComposer.getDerivedQuote(tokenIn, tokenOut, amountIn, decIn, false);
+            if (intermediate != address(0)) {
                 uint32 bonus = oracleComposer.derivedPriceSlippagePpmBonus();
                 uint256 effectiveSlippage = maxSlippage + bonus;
                 if (effectiveSlippage > PPM_DENOMINATOR) effectiveSlippage = PPM_DENOMINATOR;
 
-                uint256 unitIn = 10 ** uint256(decIn);
-                uint256 expectedOut = FullMath.mulDiv(amountIn, derivedPrice, unitIn);
                 uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - effectiveSlippage, PPM_DENOMINATOR);
                 if (amountOut < minAcceptable) revert SlippageTooHigh();
                 return;

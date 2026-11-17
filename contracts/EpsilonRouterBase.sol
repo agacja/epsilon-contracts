@@ -465,6 +465,14 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         if (order.triggerPrice == 0) return true;
         uint256 band = (order.triggerPrice * triggerTolerancePpm) / PPM_DENOMINATOR;
         if (order.makerTraits.isStopLoss()) {
+            // A low integer price can round across a stop threshold (4.7 -> 4).
+            if (currentPrice < 100) {
+                uint8 decIn = uint8(_decimalsCommitted(order.tokenIn));
+                (uint256 roundedUp, bool available) = OracleLib.composedQuote(
+                    priceVerifier, order.tokenIn, order.tokenOut, 10 ** uint256(decIn), decIn, true
+                );
+                if (available) return roundedUp <= order.triggerPrice + band;
+            }
             return currentPrice <= order.triggerPrice + band;
         } else {
             return currentPrice + band >= order.triggerPrice;
@@ -679,6 +687,13 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
             return (amountOut, 0);
         }
         uint256 expectedOut = (amountToSwap * oraclePrice) / (10 ** _decimalsCommitted(order.tokenIn));
+        if (oraclePrice < 100) {
+            bool available;
+            (expectedOut, available) = OracleLib.composedQuote(
+                priceVerifier, order.tokenIn, order.tokenOut, amountToSwap, uint8(_decimalsCommitted(order.tokenIn)), false
+            );
+            if (!available) return (amountOut, 0);
+        }
         if (amountOut <= expectedOut) {
             return (amountOut, 0);
         }
