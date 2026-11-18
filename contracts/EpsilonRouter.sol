@@ -23,6 +23,10 @@ contract EpsilonRouter is EpsilonRouterBase {
         executionModule = address(new EpsilonRouterExecution(feeCollector_, permit2_, verifier_, weth_));
     }
 
+    function _emitConfig(address subject, uint256 value) private {
+        emit ConfigUpdated(msg.sig, subject, value);
+    }
+
     function _delegateExecution() private {
         address target = executionModule;
         assembly ("memory-safe") {
@@ -319,9 +323,7 @@ contract EpsilonRouter is EpsilonRouterBase {
             }
             emit BitInvalidatorUpdated(msg.sender, makerTraits.nonce() >> 8, inv);
         }
-        else {
-            _remainingInvalidator[msg.sender][orderHash] = RemainingInvalidatorLib.fullyFilled();
-        }
+        _remainingInvalidator[msg.sender][orderHash] = RemainingInvalidatorLib.fullyFilled();
         if (_orderCreator[orderHash] == msg.sender) {
             emit OrderCancelled(orderHash);
             delete orderData[orderHash];
@@ -417,11 +419,27 @@ contract EpsilonRouter is EpsilonRouterBase {
         emit GlobalDefaultSlippageSet(ppm);
     }
 
-    function setAllowedTarget(address target, bool allowed) external onlyOwnerOrManager { allowedTargets[target] = allowed; }
+    /// @dev A token on the list would let any swap() route call transferFrom as the router, and a route through
+    ///      Permit2 would spend a signature made out to it. A target that answers balanceOf is taken for a token.
+    function setAllowedTarget(address target, bool allowed) external onlyOwnerOrManager {
+        if (allowed) {
+            if (target.code.length == 0 || target == address(PERMIT2)) revert TargetNotAllowed();
+            (bool ok, bytes memory ret) = target.staticcall(abi.encodeWithSignature("balanceOf(address)", address(this)));
+            if (ok && ret.length >= 32) revert TargetNotAllowed();
+        }
+        allowedTargets[target] = allowed;
+        _emitConfig(target, allowed ? 1 : 0);
+    }
 
-    function setGlobalKeeper(address keeper, bool status) external onlyOwnerOrManager { globalKeepers[keeper] = status; }
+    function setGlobalKeeper(address keeper, bool status) external onlyOwnerOrManager {
+        globalKeepers[keeper] = status;
+        _emitConfig(keeper, status ? 1 : 0);
+    }
 
-    function setTrustedKeeper(address keeper, bool status) external onlyOwnerOrManager { trustedKeepers[keeper] = status; }
+    function setTrustedKeeper(address keeper, bool status) external onlyOwnerOrManager {
+        trustedKeepers[keeper] = status;
+        _emitConfig(keeper, status ? 1 : 0);
+    }
 
     function setAuthorizedMatcher(address matcher, bool allowed) external onlyOwnerOrManager { authorizedMatchers[matcher] = allowed; emit MatcherAuthorized(matcher, allowed); }
 
@@ -429,14 +447,20 @@ contract EpsilonRouter is EpsilonRouterBase {
         if (feePpm > PPM_DENOMINATOR) revert FeeTooHigh();
         protocolFeePpm = feePpm;
         feeCollector = collector;
+        _emitConfig(collector, feePpm);
     }
 
     function setMaxKeeperFee(uint32 maxPpm) external onlyOwnerOrManager {
         if (maxPpm > 100_000) revert FeeTooHigh();
         maxKeeperFeePpm = maxPpm;
+        _emitConfig(address(0), maxPpm);
     }
 
-    function setMaxReferralFee(uint32 feePpm) external onlyOwnerOrManager { if (feePpm > 100_000) revert FeeTooHigh(); maxReferralFeePpm = feePpm; }
+    function setMaxReferralFee(uint32 feePpm) external onlyOwnerOrManager {
+        if (feePpm > 100_000) revert FeeTooHigh();
+        maxReferralFeePpm = feePpm;
+        _emitConfig(address(0), feePpm);
+    }
 
     function setAggregationFeeCollector(address collector) external onlyOwnerOrManager { aggregationFeeCollector = collector; emit AggregationFeeCollectorSet(collector); }
 
@@ -449,13 +473,24 @@ contract EpsilonRouter is EpsilonRouterBase {
         emit MinSwapFeePpmSet(ppm);
     }
 
-    function setMinExecutionValue(uint256 value) external onlyOwnerOrManager { minExecutionValue = value; }
+    function setMinExecutionValue(uint256 value) external onlyOwnerOrManager {
+        minExecutionValue = value;
+        _emitConfig(address(0), value);
+    }
 
-    function setSurplusSplit(uint32 _orderSplitPpm, uint32 _directSwapSplitPpm) external onlyOwnerOrManager { if (_orderSplitPpm > PPM_DENOMINATOR || _directSwapSplitPpm > PPM_DENOMINATOR) revert SurplusSplitTooHigh(); surplusSplitPpm = _orderSplitPpm; }
+    function setSurplusSplit(uint32 _orderSplitPpm, uint32 _directSwapSplitPpm) external onlyOwnerOrManager {
+        if (_orderSplitPpm > PPM_DENOMINATOR || _directSwapSplitPpm > PPM_DENOMINATOR) revert SurplusSplitTooHigh();
+        surplusSplitPpm = _orderSplitPpm;
+        _emitConfig(address(0), _orderSplitPpm);
+    }
 
     function setGlobalSurplusEnabled(bool _enabled) external onlyOwnerOrManager { globalSurplusEnabled = _enabled; emit GlobalSurplusToggled(_enabled); }
 
-    function setMatchingFee(uint32 _matchingFeePpm) external onlyOwnerOrManager { if (_matchingFeePpm > PPM_DENOMINATOR) revert FeeTooHigh(); matchingFeePpm = _matchingFeePpm; }
+    function setMatchingFee(uint32 _matchingFeePpm) external onlyOwnerOrManager {
+        if (_matchingFeePpm > PPM_DENOMINATOR) revert FeeTooHigh();
+        matchingFeePpm = _matchingFeePpm;
+        _emitConfig(address(0), _matchingFeePpm);
+    }
 
     function emergencyWithdraw(address token, address to, uint256 amount) external onlyOwnerOrManager { if (to == address(0)) revert ZeroAddress(); token.safeTransfer(to, amount); emit EmergencyWithdrawal(token, to, amount); }
 

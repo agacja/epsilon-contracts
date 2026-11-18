@@ -85,7 +85,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
         if (order.makerTraits.isExpired()) revert OrderExpired();
 
         unchecked {
-            if (lastExecutionTime > 0 && block.timestamp < lastExecutionTime + storedIntervalSeconds) revert IntervalNotPassed();
+            if (lastExecutionTime > 0 && block.timestamp < uint256(lastExecutionTime) + storedIntervalSeconds) revert IntervalNotPassed();
         }
 
         uint256 currentPrice = _oraclePrice(order);
@@ -123,6 +123,8 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
             if (remaining == 0) {
                 _invalidateOrder(order, orderHash, order.amountIn, order.amountIn, maker);
                 delete orderData[orderHash];
+                delete designatedKeeper[orderHash];
+                delete orderPostHook[orderHash];
                 delete _orderCreator[orderHash];
             }
         }

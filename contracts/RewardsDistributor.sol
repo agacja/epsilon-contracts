@@ -179,12 +179,20 @@ contract RewardsDistributor is Ownable, ReentrancyGuard {
     }
 
     /// @notice Batch claim across epochs and kinds (one root per entry).
+    /// @dev An entry that is already claimed is skipped: anyone may claim for an account, so reverting on it
+    /// would let a single front-run claim void the account's whole batch. A batch that claims nothing reverts.
     function claimMany(ClaimInput[] calldata inputs) external nonReentrant whenNotPaused {
         uint256 n = inputs.length;
+        bool any;
         for (uint256 i; i < n;) {
-            _claim(inputs[i].epochId, inputs[i].account, inputs[i].kind, inputs[i].usdgAmount, inputs[i].proof);
+            ClaimInput calldata c = inputs[i];
+            if (!claimed[c.epochId][keccak256(abi.encode(c.epochId, c.account, c.kind, c.usdgAmount))]) {
+                _claim(c.epochId, c.account, c.kind, c.usdgAmount, c.proof);
+                any = true;
+            }
             unchecked { ++i; }
         }
+        if (n != 0 && !any) revert AlreadyClaimed();
     }
 
     function _claim(uint256 epochId, address account, uint8 kind, uint256 usdgAmount, bytes32[] calldata proof)

@@ -96,9 +96,12 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     bytes4 internal constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant MAX_TOKEN_DECIMALS = 36;
     uint256 internal constant MIN_FULL_FILL_PPM = 980_000;
-    /// @dev A scalar price under this has fewer than four significant digits; stop triggers and the surplus
-    ///      reference of a composed pair then use its amount-aware quote.
+    /// @dev A scalar price under this has fewer than four significant digits; the stop trigger of a composed
+    ///      pair then uses its amount-aware quote.
     uint256 internal constant COARSE_PRICE_BELOW = 1_000;
+    /// @dev A scalar price under this truncates more than 1 ppm: surplus is then measured against the
+    ///      amount-aware quote, or not taken when the pair has none.
+    uint256 internal constant SURPLUS_SCALAR_MIN = 1_000_000;
 
     IPermit2 public immutable PERMIT2;
     IWETH public immutable WETH;
@@ -188,6 +191,9 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     event MaxTotalFeePpmSet(uint32 ppm);
     event MinExecutionAmountSet(address indexed token, uint256 amount);
     event MinSwapFeePpmSet(uint32 ppm);
+    /// @dev For the setters without an event of their own. key is the setter's selector, left-aligned; subject the
+    ///      address the value is set for (zero when there is none); a flag is 1 or 0.
+    event ConfigUpdated(bytes32 indexed key, address indexed subject, uint256 value);
 
     // ───────────────────────── Errors ─────────────────────────
 
@@ -240,6 +246,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     error OrderTypeUnmatchable();
     error FloorRequired();
     error FullFillRequired();
+    error PostHookGasTooLow();
 
     modifier onlyOwnerOrManager() {
         if (msg.sender != owner() && msg.sender != manager) revert NotOwnerOrManager();
@@ -313,7 +320,11 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         view
     {
         MakerTraits traits = order.makerTraits;
-        if (traits.isStopLoss() || traits.isTrailing() || traits.allowMultipleFills() || traits.hasPostHook()) {
+        // a matched leg pays the receiver in WETH and cannot unwrap it
+        if (
+            traits.isStopLoss() || traits.isTrailing() || traits.allowMultipleFills() || traits.hasPostHook()
+                || (traits.unwrapWeth() && order.tokenOut == address(WETH))
+        ) {
             revert OrderTypeUnmatchable();
         }
         address designated = designatedKeeper[orderHash];
@@ -354,7 +365,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         if (signature.length == 65) {
             bytes32 r; bytes32 s; uint8 v;
             assembly { r := calldataload(signature.offset) s := calldataload(add(signature.offset, 0x20)) v := byte(0, calldataload(add(signature.offset, 0x40))) }
-            address signer = ECDSA.recover(orderHash, v, r, s);
+            address signer = ECDSA.tryRecover(orderHash, v, r, s);
             if (signer == maker && signer != address(0)) return;
         }
         try IERC1271(maker).isValidSignature(orderHash, signature) returns (bytes4 magicValue) { if (magicValue == ERC1271_MAGIC_VALUE) return; } catch {}
@@ -438,7 +449,8 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     }
 
     function _checkRemainingMakingAmount(Order calldata order, bytes32 orderHash) internal view returns (uint256) {
-        return order.makerTraits.useBitInvalidator() ? order.amountIn : _remainingInvalidator[order.maker][orderHash].remaining(order.amountIn);
+        uint256 rem = _remainingInvalidator[order.maker][orderHash].remaining(order.amountIn);
+        return order.makerTraits.useBitInvalidator() ? order.amountIn : rem;
     }
 
     function _invalidateOrder(Order calldata order, bytes32 orderHash, uint256 remainingMakingAmount, uint256 makingAmount, address maker) internal {
@@ -602,7 +614,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
 
     function _finalizeFill(Order calldata order, bytes32 orderHash, address maker, uint256 makingAmount, uint256 amountOut, uint256 oraclePrice, uint256 swapAmt) internal {
         uint256 afterFees = _distributeFees(order, makingAmount, amountOut);
-        (uint256 adjustedAmountOut, uint256 surplusCaptured) = _captureSurplus(order, swapAmt, afterFees, orderHash, oraclePrice);
+        (uint256 adjustedAmountOut, uint256 surplusCaptured) = _captureSurplus(order, makingAmount, swapAmt, afterFees, orderHash, oraclePrice);
         _sendToUser(order, adjustedAmountOut);
         _tryPostHook(order.makerTraits.hasPostHook(), orderHash, maker, order.tokenIn, order.tokenOut, makingAmount, amountOut, adjustedAmountOut, surplusCaptured);
     }
@@ -684,7 +696,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         }
     }
 
-    function _captureSurplus(Order calldata order, uint256 amountToSwap, uint256 amountOut, bytes32 orderHash, uint256 oraclePrice) internal returns (uint256 adjustedAmountOut, uint256 surplusProtocolShare) {
+    function _captureSurplus(Order calldata order, uint256 makingAmount, uint256 amountToSwap, uint256 amountOut, bytes32 orderHash, uint256 oraclePrice) internal returns (uint256 adjustedAmountOut, uint256 surplusProtocolShare) {
         if ((!order.makerTraits.surplusEnabled() && !globalSurplusEnabled) || oraclePrice == 0) {
             return (amountOut, 0);
         }
@@ -693,12 +705,16 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
             return (amountOut, 0);
         }
         uint256 expectedOut = (amountToSwap * oraclePrice) / (10 ** _decimalsCommitted(order.tokenIn));
-        if (oraclePrice < COARSE_PRICE_BELOW) {
+        if (oraclePrice < SURPLUS_SCALAR_MIN) {
             bool available;
             (expectedOut, available) = OracleLib.composedQuote(
                 priceVerifier, order.tokenIn, order.tokenOut, amountToSwap, uint8(_decimalsCommitted(order.tokenIn)), true
             );
             if (!available) return (amountOut, 0);
+        }
+        if (order.triggerAmountOut != 0 && order.amountIn != 0) {
+            uint256 floorOut = FullMath.mulDivRoundingUp(makingAmount, order.triggerAmountOut, order.amountIn);
+            if (floorOut > expectedOut) expectedOut = floorOut;
         }
         if (amountOut <= expectedOut) {
             return (amountOut, 0);
@@ -729,6 +745,10 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         if (!hasHook) return;
         address hook = orderPostHook[orderHash];
         if (hook == address(0)) return;
+        // the call below reverts outside its try when the hook has no code
+        if (hook.code.length == 0) { emit PostHookExecuted(orderHash, hook, false); return; }
+        // a call forwards at most 63/64 of the gas left: short of this the hook would run with less than its limit
+        if (gasleft() < postHookGasLimit + postHookGasLimit / 63 + 10_000) revert PostHookGasTooLow();
         try IPostExecutionHook(hook).postExecutionHook{gas: postHookGasLimit}(orderHash, maker, tokenIn, tokenOut, amountIn, grossAmountOut, netAmountOut, surplusCaptured) {
             emit PostHookExecuted(orderHash, hook, true);
         } catch {

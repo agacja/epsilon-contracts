@@ -11,7 +11,6 @@ interface IEpsilonTWAPOracle {
     function getTWAPPrice(address tokenIn, address tokenOut) external view returns (uint256);
     function tryGetTWAPPrice(address tokenIn, address tokenOut) external view returns (uint256);
     function tryGetTWAPPriceWithPool(address tokenIn, address tokenOut) external view returns (uint256 price, address pool);
-    function validateSwapOutput(address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut, uint256 maxSlippagePpm) external view;
     function validateSpotVsTWAP(address tokenIn, address tokenOut) external view;
 }
 
@@ -99,6 +98,7 @@ contract ChainlinkPriceVerifier is Ownable {
     error InvalidPair();
     error InvalidFeed();
     error InvalidOracle();
+    error TWAPDeviationTooHigh(); // the TWAP oracle's selector, which the keeper's revert decoder already knows
 
     constructor() {
         _initializeOwner(msg.sender);
@@ -183,7 +183,7 @@ contract ChainlinkPriceVerifier is Ownable {
             } catch {
                 revert InvalidFeed();
             }
-            if (answer <= 0 || updatedAt == 0) revert InvalidPrice();
+            if (answer <= 0 || updatedAt == 0 || updatedAt > block.timestamp) revert InvalidPrice();
             if (feedDecimals > 18) revert FeedDecimalsTooHigh();
             uint32 staleness = feedMaxStaleness[token];
             if (staleness == 0) staleness = defaultMaxStaleness;
@@ -269,7 +269,7 @@ contract ChainlinkPriceVerifier is Ownable {
 
         (, int256 answer, , uint256 updatedAt, ) = IChainlinkAggregator(agg).latestRoundData();
         if (answer <= 0) revert InvalidPrice();
-        if (updatedAt == 0) revert InvalidPrice();
+        if (updatedAt == 0 || updatedAt > block.timestamp) revert InvalidPrice();
 
         uint32 staleness = feedMaxStaleness[token];
         if (staleness == 0) staleness = defaultMaxStaleness;
@@ -328,7 +328,7 @@ contract ChainlinkPriceVerifier is Ownable {
 
     /// @dev degraded: pair HAS a configured source that is unreadable right now
     ///      — distinct from unconfigured, which returns (0, false).
-    function _resolvePriceDetailed(address tokenIn, address tokenOut, uint8 decimalsOut)
+    function _resolvePriceDetailed(address tokenIn, address tokenOut, uint8 decimalsOut, bool settlement)
         internal
         view
         returns (uint256 price, bool direct, address intermediate, bool degraded)
@@ -342,7 +342,12 @@ contract ChainlinkPriceVerifier is Ownable {
         if (address(twapOracle) != address(0)) {
             // pool != 0 with price 0 = configured-but-broken, not unpriced
             (uint256 twapPrice, address pool) = twapOracle.tryGetTWAPPriceWithPool(tokenIn, tokenOut);
-            if (twapPrice > 0) return (twapPrice, true, address(0), false);
+            if (twapPrice > 0) {
+                // a settlement read runs before a fill's routes: after them the spot carries the fill's own
+                // price impact. Tooling reads never compare it, or a small swap would blind every view and script.
+                if (settlement) twapOracle.validateSpotVsTWAP(tokenIn, tokenOut);
+                return (twapPrice, true, address(0), false);
+            }
             if (pool != address(0)) degraded = true;
         }
         // TWAP-preferred but unavailable: Chainlink still beats the composed path
@@ -358,20 +363,20 @@ contract ChainlinkPriceVerifier is Ownable {
         return (0, false, address(0), degraded);
     }
 
-    /// @notice Settlement price read; decOut is router-committed. 0 = no oracle path.
+    /// @notice Settlement price read; decOut is router-committed. 0 = no oracle path. The only read that checks a TWAP pair's spot against its TWAP.
     function getPrice(address tokenIn, address tokenOut, uint8 /*decIn*/, uint8 decOut) external view returns (uint256 price) {
-        return _getPrice(tokenIn, tokenOut, decOut);
+        return _getPrice(tokenIn, tokenOut, decOut, true);
     }
 
-    /// @notice Tooling overload (live decimals); never on the settlement path.
+    /// @notice Tooling overload (live decimals); never on the settlement path, and without the spot-against-TWAP check.
     function getPrice(address tokenIn, address tokenOut) external view returns (uint256 price) {
-        return _getPrice(tokenIn, tokenOut, IERC20Metadata(tokenOut).decimals());
+        return _getPrice(tokenIn, tokenOut, IERC20Metadata(tokenOut).decimals(), false);
     }
 
-    function _getPrice(address tokenIn, address tokenOut, uint8 decimalsOut) internal view returns (uint256 price) {
+    function _getPrice(address tokenIn, address tokenOut, uint8 decimalsOut, bool settlement) internal view returns (uint256 price) {
         _requireSequencerUp();
         bool degraded;
-        (price, , , degraded) = _resolvePriceDetailed(tokenIn, tokenOut, decimalsOut);
+        (price, , , degraded) = _resolvePriceDetailed(tokenIn, tokenOut, decimalsOut, settlement);
         // fail closed: returning 0 would downgrade a broken pair to quote-bounded fills
         if (degraded) revert OracleDegraded();
         if (price == 0 && pairMustBePriced[_getPairKey(tokenIn, tokenOut)]) revert RequiredPairUnpriced();
@@ -433,7 +438,11 @@ contract ChainlinkPriceVerifier is Ownable {
         (bool useChainlink, bool useTWAP) = _selectOracle(tokenIn, tokenOut);
 
         if (useTWAP) {
-            twapOracle.validateSwapOutput(tokenIn, tokenOut, amountIn, amountOut, maxSlippage);
+            // output bound only: the spot check ran in the settlement price read, on the state before the routes
+            uint256 expectedOut = FullMath.mulDiv(amountIn, twapOracle.getTWAPPrice(tokenIn, tokenOut), 10 ** uint256(decIn));
+            if (amountOut < FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - maxSlippage, PPM_DENOMINATOR)) {
+                revert TWAPDeviationTooHigh();
+            }
             return;
         }
         if (useChainlink) {
