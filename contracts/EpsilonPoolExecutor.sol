@@ -4,45 +4,64 @@ pragma solidity 0.8.28;
 import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
 import {ReentrancyGuardTransient} from "solady/utils/ReentrancyGuardTransient.sol";
 
-/// @dev A constant-product pair, and a Solidly pair, which also prices its own swap.
 interface IEpsilonPair {
     function getReserves() external view returns (uint256 reserve0, uint256 reserve1, uint256 blockTimestampLast);
     function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data) external;
     function getAmountOut(uint256 amountIn, address tokenIn) external view returns (uint256);
 }
 
-/// @dev A concentrated-liquidity pool: Uniswap v3 and its forks share this signature and differ in the
-///      name of the callback that collects the input.
 interface IEpsilonConcentratedPool {
     function swap(address recipient, bool zeroForOne, int256 amountSpecified, uint160 sqrtPriceLimitX96, bytes calldata data)
         external
         returns (int256 amount0, int256 amount1);
 }
 
-/// @title  EpsilonPoolExecutor
-/// @notice Swaps an exact input along a path of pools that may belong to different venues, calling the
-///         pools themselves: one EpsilonRouter leg can cross from one venue into another.
-/// @dev    Allowlisted as an ordinary swap target. It has no owner, no configuration and no immutables, so
-///         the same bytecode serves every chain. It holds no funds and no approvals at rest: it spends
-///         what the caller approved for this call and pays the output to the caller. Pools are called
-///         with fixed selectors and empty data only; nothing here calls an address with calldata the
-///         caller chose.
+interface IEpsilonV4Manager {
+    struct PoolKey {
+        address currency0;
+        address currency1;
+        uint24 fee;
+        int24 tickSpacing;
+        address hooks;
+    }
+
+    struct SwapParams {
+        bool zeroForOne;
+        int256 amountSpecified;
+        uint160 sqrtPriceLimitX96;
+    }
+
+    function unlock(bytes calldata data) external returns (bytes memory);
+    function swap(PoolKey memory key, SwapParams memory params, bytes calldata hookData) external returns (int256 delta);
+    function sync(address currency) external;
+    function settle() external payable returns (uint256);
+    function take(address currency, address to, uint256 amount) external;
+}
+
+interface IEpsilonWrappedNative {
+    function deposit() external payable;
+    function withdraw(uint256 amount) external;
+}
+
 contract EpsilonPoolExecutor is ReentrancyGuardTransient {
     using SafeTransferLib for address;
 
-    /// @dev Constant-product pair whose fee comes with the hop (Uniswap v2 and forks).
     uint8 public constant KIND_PAIR = 0;
-    /// @dev Pair that prices its own swap with getAmountOut (Solidly: stable and volatile).
     uint8 public constant KIND_QUOTING_PAIR = 1;
-    /// @dev Concentrated-liquidity pool that collects its input in a swap callback.
     uint8 public constant KIND_CONCENTRATED = 2;
+    uint8 public constant KIND_V4 = 3;
+
+    uint8 public constant NATIVE_IN = 1;
+    uint8 public constant NATIVE_OUT = 2;
 
     struct Hop {
         address pool;
         address tokenOut;
         uint8 kind;
-        // KIND_PAIR: the pair's swap fee in parts per million. Too low a fee fails the pair's own check.
-        uint24 feePpm;
+        uint24 fee;
+        int24 tickSpacing;
+        address hooks;
+        uint8 native;
     }
 
     error ZeroAmountIn();
@@ -58,23 +77,13 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
     uint160 private constant MIN_SQRT_RATIO = 4295128739;
     uint160 private constant MAX_SQRT_RATIO = 1461446703485210103287273052203988822378723970342;
 
-    // Transient: the concentrated pool whose swap is running, the token it is owed, how much of the hop's
-    // input it has not collected yet and who pays it: the caller for the first hop, this contract after.
-    // keccak256("EpsilonPoolExecutor.pool" / ".token" / ".owed" / ".payer") - 1.
     uint256 private constant POOL_SLOT = 0xd614dac1882ba1be28259bcf21b6860dbed01081aea2663515d8c982f65da7b7;
     uint256 private constant TOKEN_SLOT = 0x103626998a619832573ff27526d014089dc0b68595e69644c698354d2289afed;
     uint256 private constant OWED_SLOT = 0x0af1bca33196ef3123b9fe42abe0afa7a65964150971e1f5ca5bd2b899fe702e;
     uint256 private constant PAYER_SLOT = 0x54fdf2daa65abaae4e8c1be70de7c74c63a0f2ae91f3283bd7fa68bb3107f8e1;
+    uint256 private constant MANAGER_SLOT = 0xab809090f042886d5608ba35edf92c9351676959867ea96f20ef567b34b8e892;
+    uint256 private constant REQUEST_SLOT = 0xa5225cf3e6638870befc6bc70a70864562b221464e21a1a9e58e905a39ef59a2;
 
-    /// @notice Pulls `amountIn` of `tokenIn` from the caller, swaps it hop by hop and pays the last hop's
-    ///         output to the caller. Reverts unless the caller receives at least `minAmountOut`.
-    /// @dev    Each hop spends what the previous one produced, measured by balance, so tokens that take
-    ///         a fee on transfer route correctly. Tokens take the shortest way: the caller pays the
-    ///         first pool directly, a hop pays the next pair directly, the last hop pays the caller.
-    ///         Tokens someone sent to this contract are never part of a swap: they could push another
-    ///         caller's input past what a pool can take. A pair is swapped the way its own router does
-    ///         it, on its balance over its reserves, which is the only rule that holds for tokens that
-    ///         trade or sync through their pair while they are being transferred.
     function swapExactIn(address tokenIn, uint256 amountIn, Hop[] calldata hops, uint256 minAmountOut)
         external
         nonReentrant
@@ -83,76 +92,90 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         uint256 n = hops.length;
         if (amountIn == 0) revert ZeroAmountIn();
         if (n == 0) revert NoHops();
-        address tokenOut = hops[n - 1].tokenOut;
+        address tokenOut;
+        unchecked {
+            tokenOut = hops[n - 1].tokenOut;
+        }
         if (tokenOut == tokenIn) revert SameToken();
 
         uint256 balanceBefore = SafeTransferLib.balanceOf(tokenOut, msg.sender);
-        // A concentrated pool collects its input in the callback: as the first hop, from the caller.
-        if (hops[0].kind != KIND_CONCENTRATED) tokenIn.safeTransferFrom(msg.sender, hops[0].pool, amountIn);
+        if (hops[0].kind < KIND_CONCENTRATED) tokenIn.safeTransferFrom(msg.sender, hops[0].pool, amountIn);
 
         address token = tokenIn;
-        // What this contract held of `token` before the previous hop paid its output here.
         uint256 held;
-        for (uint256 i; i < n; ++i) {
+        for (uint256 i; i < n;) {
             Hop calldata hop = hops[i];
-            if (hop.tokenOut == token) revert SameToken();
+            uint256 kind = hop.kind;
+            address output = hop.tokenOut;
+
+            uint256 next;
+            unchecked {
+                next = i + 1;
+                if (kind == KIND_V4) {
+                    while (next != n && _sameUnlock(hops[next - 1], hops[next])) ++next;
+                    output = hops[next - 1].tokenOut;
+                }
+            }
+            if (output == token) revert SameToken();
 
             address to = msg.sender;
             uint256 heldNext;
-            if (i + 1 != n) {
-                Hop calldata next = hops[i + 1];
-                if (next.kind == KIND_CONCENTRATED) {
-                    to = address(this);
-                    heldNext = SafeTransferLib.balanceOf(hop.tokenOut, address(this));
+            if (next != n) {
+                Hop calldata paid = hops[next];
+                if (paid.kind < KIND_CONCENTRATED) {
+                    to = paid.pool;
                 } else {
-                    to = next.pool;
+                    to = address(this);
+                    heldNext = SafeTransferLib.balanceOf(output, address(this));
                 }
             }
 
-            if (hop.kind != KIND_CONCENTRATED) {
-                _swapPair(hop, token, to);
-            } else if (i == 0) {
-                _swapConcentrated(hop.pool, token, hop.tokenOut, to, msg.sender, amountIn);
+            if (kind < KIND_CONCENTRATED) {
+                _swapPair(hop.pool, kind, hop.fee, token, output, to);
             } else {
-                _swapConcentrated(
-                    hop.pool, token, hop.tokenOut, to, address(this), SafeTransferLib.balanceOf(token, address(this)) - held
-                );
+                address payer = msg.sender;
+                uint256 amount = amountIn;
+                if (i != 0) {
+                    payer = address(this);
+                    amount = SafeTransferLib.balanceOf(token, address(this)) - held;
+                }
+                if (kind == KIND_CONCENTRATED) _swapConcentrated(hop.pool, token, output, to, payer, amount);
+                else if (kind == KIND_V4) _swapV4(hops[i:next], token, to, payer, amount);
+                else revert UnknownHopKind();
             }
-            token = hop.tokenOut;
+
+            token = output;
             held = heldNext;
+            i = next;
         }
 
         amountOut = SafeTransferLib.balanceOf(tokenOut, msg.sender) - balanceBefore;
         if (amountOut == 0 || amountOut < minAmountOut) revert InsufficientOutput();
     }
 
-    /// @dev The input is the pair's balance over its reserve, read after the tokens arrived: what the pair
-    ///      itself will count, whatever the token did to the pair during the transfer.
-    function _swapPair(Hop calldata hop, address tokenIn, address to) private {
-        bool zeroForOne = tokenIn < hop.tokenOut;
-        (uint256 reserve0, uint256 reserve1,) = IEpsilonPair(hop.pool).getReserves();
-        (uint256 reserveIn, uint256 reserveOut) = zeroForOne ? (reserve0, reserve1) : (reserve1, reserve0);
-        uint256 input = SafeTransferLib.balanceOf(tokenIn, hop.pool) - reserveIn;
-
-        uint256 out;
-        if (hop.kind == KIND_PAIR) {
-            uint256 net = input * (PPM - hop.feePpm);
-            out = (net * reserveOut) / (reserveIn * PPM + net);
-        } else if (hop.kind == KIND_QUOTING_PAIR) {
-            out = IEpsilonPair(hop.pool).getAmountOut(input, tokenIn);
+    function sweep(address token, address to) external nonReentrant returns (uint256 amount) {
+        if (token == address(0)) {
+            amount = address(this).balance;
+            to.safeTransferETH(amount);
         } else {
-            revert UnknownHopKind();
+            amount = token.safeTransferAll(to);
         }
-        IEpsilonPair(hop.pool).swap(zeroForOne ? 0 : out, zeroForOne ? out : 0, to, "");
     }
 
-    /// @notice Sends this contract's whole balance of `token` to `to`.
-    /// @dev    No swap leaves anything here, so a balance was sent by someone: by mistake, or to fill up
-    ///         a token that limits what one address may hold, which would block that token as an
-    ///         intermediate. Anyone may take it. The lock keeps this out of a running swap, the only
-    ///         time a caller's tokens are here.
-    function sweep(address token, address to) external nonReentrant returns (uint256 amount) {
-        amount = token.safeTransferAll(to);
+    function _swapPair(address pair, uint256 kind, uint256 feePpm, address tokenIn, address tokenOut, address to) private {
+        bool zeroForOne = tokenIn < tokenOut;
+        (uint256 reserve0, uint256 reserve1,) = IEpsilonPair(pair).getReserves();
+        (uint256 reserveIn, uint256 reserveOut) = zeroForOne ? (reserve0, reserve1) : (reserve1, reserve0);
+        uint256 input = SafeTransferLib.balanceOf(tokenIn, pair) - reserveIn;
+
+        uint256 out;
+        if (kind == KIND_PAIR) {
+            uint256 net = input * (PPM - feePpm);
+            out = (net * reserveOut) / (reserveIn * PPM + net);
+        } else {
+            out = IEpsilonPair(pair).getAmountOut(input, tokenIn);
+        }
+        IEpsilonPair(pair).swap(zeroForOne ? 0 : out, zeroForOne ? out : 0, to, "");
     }
 
     function _swapConcentrated(address pool, address tokenIn, address tokenOut, address to, address payer, uint256 amount)
@@ -179,16 +202,9 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
             tstore(OWED_SLOT, 0)
             tstore(PAYER_SLOT, 0)
         }
-        // A pool that ran out of liquidity takes part of the input. The rest must not stay here, nor
-        // with a router that has already taken the whole amount from its user.
         if (uncollected != 0) revert PartialSwap();
     }
 
-    /// @dev The swap callback of every concentrated-liquidity venue: the name differs per venue
-    ///      (uniswapV3SwapCallback, pancakeV3SwapCallback, ...), the arguments
-    ///      (int256 amount0Delta, int256 amount1Delta, bytes data) do not. Only the pool whose swap is
-    ///      running is answered, with the token of that hop and no more than the hop's input, taken from
-    ///      the caller of swapExactIn for the first hop and from this contract's balance after it.
     fallback() external {
         address pool;
         address token;
@@ -221,8 +237,101 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         else token.safeTransferFrom(payer, msg.sender, pay);
     }
 
-    /// @dev The chains this runs on support transient storage; Solady's default keeps the lock in a
-    ///      persistent slot off mainnet.
+    function _sameUnlock(Hop calldata hop, Hop calldata next) private pure returns (bool) {
+        return next.kind == KIND_V4 && next.pool == hop.pool
+            && ((hop.native & NATIVE_OUT) != 0) == ((next.native & NATIVE_IN) != 0);
+    }
+
+    function _swapV4(Hop[] calldata run, address tokenIn, address to, address payer, uint256 amount) private {
+        if (amount == 0) revert ZeroAmountIn();
+        if (amount > uint256(uint128(type(int128).max))) revert AmountTooLarge();
+        address manager = run[0].pool;
+        bytes memory request = abi.encode(tokenIn, amount, payer, to, run);
+        bytes32 digest = keccak256(request);
+        assembly ("memory-safe") {
+            tstore(MANAGER_SLOT, manager)
+            tstore(REQUEST_SLOT, digest)
+        }
+        IEpsilonV4Manager(manager).unlock(request);
+        assembly ("memory-safe") {
+            tstore(MANAGER_SLOT, 0)
+            tstore(REQUEST_SLOT, 0)
+        }
+    }
+
+    function unlockCallback(bytes calldata request) external returns (bytes memory) {
+        address manager;
+        bytes32 digest;
+        assembly ("memory-safe") {
+            manager := tload(MANAGER_SLOT)
+            digest := tload(REQUEST_SLOT)
+        }
+        if (msg.sender != manager || manager == address(0) || keccak256(request) != digest) revert UnexpectedCallback();
+        assembly ("memory-safe") {
+            tstore(REQUEST_SLOT, 0)
+        }
+        (address tokenIn, uint256 amount, address payer, address to, Hop[] memory run) =
+            abi.decode(request, (address, uint256, address, address, Hop[]));
+
+        bool nativeIn = (run[0].native & NATIVE_IN) != 0;
+        address currency = nativeIn ? address(0) : tokenIn;
+        uint256 flowing = amount;
+        uint256 count = run.length;
+        for (uint256 k; k < count; ++k) {
+            Hop memory hop = run[k];
+            address next = (hop.native & NATIVE_OUT) != 0 ? address(0) : hop.tokenOut;
+            if (next == currency) revert SameToken();
+            bool zeroForOne = currency < next;
+            int256 delta = IEpsilonV4Manager(manager).swap(
+                IEpsilonV4Manager.PoolKey(
+                    zeroForOne ? currency : next, zeroForOne ? next : currency, hop.fee, hop.tickSpacing, hop.hooks
+                ),
+                IEpsilonV4Manager.SwapParams(
+                    zeroForOne, -int256(flowing), zeroForOne ? MIN_SQRT_RATIO + 1 : MAX_SQRT_RATIO - 1
+                ),
+                ""
+            );
+            (int256 spent, int256 got) =
+                zeroForOne ? (delta >> 128, int256(int128(delta))) : (int256(int128(delta)), delta >> 128);
+            if (spent != -int256(flowing)) revert PartialSwap();
+            if (got <= 0) revert InsufficientOutput();
+            flowing = uint256(got);
+            currency = next;
+        }
+
+        IEpsilonV4Manager(manager).sync(nativeIn ? address(0) : tokenIn);
+        if (nativeIn) {
+            if (payer != address(this)) tokenIn.safeTransferFrom(payer, address(this), amount);
+            IEpsilonWrappedNative(tokenIn).withdraw(amount);
+            IEpsilonV4Manager(manager).settle{value: amount}();
+        } else {
+            if (payer == address(this)) tokenIn.safeTransfer(manager, amount);
+            else tokenIn.safeTransferFrom(payer, manager, amount);
+            IEpsilonV4Manager(manager).settle();
+        }
+
+        if (currency == address(0)) {
+            address wrapped;
+            unchecked {
+                wrapped = run[count - 1].tokenOut;
+            }
+            IEpsilonV4Manager(manager).take(address(0), address(this), flowing);
+            IEpsilonWrappedNative(wrapped).deposit{value: flowing}();
+            if (to != address(this)) wrapped.safeTransfer(to, flowing);
+        } else {
+            IEpsilonV4Manager(manager).take(currency, to, flowing);
+        }
+        return "";
+    }
+
+    receive() external payable {
+        address manager;
+        assembly ("memory-safe") {
+            manager := tload(MANAGER_SLOT)
+        }
+        if (manager == address(0)) revert UnexpectedCallback();
+    }
+
     function _useTransientReentrancyGuardOnlyOnMainnet() internal pure override returns (bool) {
         return false;
     }
