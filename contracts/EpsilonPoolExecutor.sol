@@ -71,9 +71,10 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
     /// @dev    Each hop spends what the previous one produced, measured by balance, so tokens that take
     ///         a fee on transfer route correctly. Tokens take the shortest way: the caller pays the
     ///         first pool directly, a hop pays the next pair directly, the last hop pays the caller.
-    ///         A hop's input is what arrived for it and nothing else: tokens someone sent to this
-    ///         contract or to a pair beforehand are not part of the swap, or anyone could push another
-    ///         caller's input past what a later pool can take and make the swap revert.
+    ///         Tokens someone sent to this contract are never part of a swap: they could push another
+    ///         caller's input past what a pool can take. A pair is swapped the way its own router does
+    ///         it, on its balance over its reserves, which is the only rule that holds for tokens that
+    ///         trade or sync through their pair while they are being transferred.
     function swapExactIn(address tokenIn, uint256 amountIn, Hop[] calldata hops, uint256 minAmountOut)
         external
         nonReentrant
@@ -86,16 +87,12 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         if (tokenOut == tokenIn) revert SameToken();
 
         uint256 balanceBefore = SafeTransferLib.balanceOf(tokenOut, msg.sender);
-        // What the place a hop finds its input in (its pair, or this contract for a concentrated pool)
-        // held of that token before the swap's own tokens arrived there.
-        uint256 held;
         // A concentrated pool collects its input in the callback: as the first hop, from the caller.
-        if (hops[0].kind != KIND_CONCENTRATED) {
-            held = SafeTransferLib.balanceOf(tokenIn, hops[0].pool);
-            tokenIn.safeTransferFrom(msg.sender, hops[0].pool, amountIn);
-        }
+        if (hops[0].kind != KIND_CONCENTRATED) tokenIn.safeTransferFrom(msg.sender, hops[0].pool, amountIn);
 
         address token = tokenIn;
+        // What this contract held of `token` before the previous hop paid its output here.
+        uint256 held;
         for (uint256 i; i < n; ++i) {
             Hop calldata hop = hops[i];
             if (hop.tokenOut == token) revert SameToken();
@@ -104,12 +101,16 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
             uint256 heldNext;
             if (i + 1 != n) {
                 Hop calldata next = hops[i + 1];
-                to = next.kind == KIND_CONCENTRATED ? address(this) : next.pool;
-                heldNext = SafeTransferLib.balanceOf(hop.tokenOut, to);
+                if (next.kind == KIND_CONCENTRATED) {
+                    to = address(this);
+                    heldNext = SafeTransferLib.balanceOf(hop.tokenOut, address(this));
+                } else {
+                    to = next.pool;
+                }
             }
 
             if (hop.kind != KIND_CONCENTRATED) {
-                _swapPair(hop, token, to, held);
+                _swapPair(hop, token, to);
             } else if (i == 0) {
                 _swapConcentrated(hop.pool, token, hop.tokenOut, to, msg.sender, amountIn);
             } else {
@@ -125,13 +126,13 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         if (amountOut == 0 || amountOut < minAmountOut) revert InsufficientOutput();
     }
 
-    /// @dev The output is priced on the pair's reserves for what this swap brought. Tokens the pair held
-    ///      beyond its reserves stay with the pair.
-    function _swapPair(Hop calldata hop, address tokenIn, address to, uint256 held) private {
+    /// @dev The input is the pair's balance over its reserve, read after the tokens arrived: what the pair
+    ///      itself will count, whatever the token did to the pair during the transfer.
+    function _swapPair(Hop calldata hop, address tokenIn, address to) private {
         bool zeroForOne = tokenIn < hop.tokenOut;
         (uint256 reserve0, uint256 reserve1,) = IEpsilonPair(hop.pool).getReserves();
         (uint256 reserveIn, uint256 reserveOut) = zeroForOne ? (reserve0, reserve1) : (reserve1, reserve0);
-        uint256 input = SafeTransferLib.balanceOf(tokenIn, hop.pool) - held;
+        uint256 input = SafeTransferLib.balanceOf(tokenIn, hop.pool) - reserveIn;
 
         uint256 out;
         if (hop.kind == KIND_PAIR) {
