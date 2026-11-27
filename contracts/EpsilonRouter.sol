@@ -481,7 +481,9 @@ contract EpsilonRouter is EpsilonRouterBase {
     function setSurplusSplit(uint32 _orderSplitPpm, uint32 _directSwapSplitPpm) external onlyOwnerOrManager {
         if (_orderSplitPpm > PPM_DENOMINATOR || _directSwapSplitPpm > PPM_DENOMINATOR) revert SurplusSplitTooHigh();
         surplusSplitPpm = _orderSplitPpm;
+        directSwapSurplusSplitPpm = _directSwapSplitPpm;
         _emitConfig(address(0), _orderSplitPpm);
+        emit ConfigUpdated(this.directSwapSurplusSplitPpm.selector, address(0), _directSwapSplitPpm);
     }
 
     function setGlobalSurplusEnabled(bool _enabled) external onlyOwnerOrManager { globalSurplusEnabled = _enabled; emit GlobalSurplusToggled(_enabled); }

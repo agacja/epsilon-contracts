@@ -139,6 +139,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     /// @dev swap() floor, in ppm, on the fee legs paid to aggregationFeeCollector; 0 = off. Packed with the
     ///      collector and the total cap, which swap() reads anyway.
     uint32 public minSwapFeePpm;
+    uint32 public directSwapSurplusSplitPpm;
 
     mapping(address => bool) public allowedTargets;
     mapping(address => bool) public globalKeepers;
@@ -729,6 +730,36 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
             order.tokenOut.safeTransfer(feeCollector, surplusProtocolShare);
         }
         emit SurplusCaptured(orderHash, order.tokenOut, surplus, surplusProtocolShare, surplus - surplusProtocolShare);
+    }
+
+    function _captureSwapSurplus(address tokenOut, uint256 amountOut, uint256 expectedAmountOut, uint256 minAmountOut)
+        internal
+        returns (uint256)
+    {
+        uint256 split = directSwapSurplusSplitPpm;
+        if (split == 0 || expectedAmountOut == 0 || expectedAmountOut < minAmountOut || amountOut <= expectedAmountOut) {
+            return amountOut;
+        }
+        unchecked {
+            uint256 surplus = amountOut - expectedAmountOut;
+            uint256 protocolShare = FullMath.mulDiv(surplus, split, PPM_DENOMINATOR);
+            if (protocolShare == 0) return amountOut;
+            address collector = feeCollector;
+            bool sent;
+            assembly ("memory-safe") {
+                mstore(0x14, collector)
+                mstore(0x34, protocolShare)
+                mstore(0x00, 0xa9059cbb000000000000000000000000)
+                sent := call(gas(), tokenOut, 0, 0x10, 0x44, 0x00, 0x20)
+                if iszero(and(eq(mload(0x00), 1), sent)) {
+                    sent := lt(or(iszero(extcodesize(tokenOut)), returndatasize()), sent)
+                }
+                mstore(0x34, 0)
+            }
+            if (!sent) return amountOut;
+            emit SurplusCaptured(bytes32(0), tokenOut, surplus, protocolShare, surplus - protocolShare);
+            return amountOut - protocolShare;
+        }
     }
 
     function _checkReentrancy(Order calldata order, bytes32 orderHash, address maker) internal view {

@@ -255,6 +255,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
             if (aggregationFee > 0) tokenOut.safeTransfer(aggregationFeeCollector, aggregationFee);
             unchecked { amountOut = grossOut - referralFee - protocolFee - aggregationFee; }
         }
+        amountOut = _captureSwapSurplus(tokenOut, amountOut, expectedAmountOut, minAmountOut);
         if (amountOut < minAmountOut) revert InsufficientOutput();
         if (unwrapOut && tokenOut == address(WETH)) {
             _unwrapAndSendETH(msg.sender, amountOut);

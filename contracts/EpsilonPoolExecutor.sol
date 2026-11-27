@@ -72,8 +72,10 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
     error InsufficientOutput();
     error PartialSwap();
     error UnexpectedCallback();
+    error HookDataLength();
 
     uint256 private constant PPM = 1_000_000;
+    uint256 private constant PLAIN_RUN_OFFSET = 0xa0;
     uint160 private constant MIN_SQRT_RATIO = 4295128739;
     uint160 private constant MAX_SQRT_RATIO = 1461446703485210103287273052203988822378723970342;
 
@@ -89,6 +91,32 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         nonReentrant
         returns (uint256 amountOut)
     {
+        bytes[] calldata none;
+        assembly ("memory-safe") {
+            none.offset := 0
+            none.length := 0
+        }
+        amountOut = _swapExactIn(tokenIn, amountIn, hops, none, minAmountOut);
+    }
+
+    function swapExactInWithHookData(
+        address tokenIn,
+        uint256 amountIn,
+        Hop[] calldata hops,
+        bytes[] calldata hookData,
+        uint256 minAmountOut
+    ) external nonReentrant returns (uint256 amountOut) {
+        if (hookData.length != hops.length) revert HookDataLength();
+        amountOut = _swapExactIn(tokenIn, amountIn, hops, hookData, minAmountOut);
+    }
+
+    function _swapExactIn(
+        address tokenIn,
+        uint256 amountIn,
+        Hop[] calldata hops,
+        bytes[] calldata hookData,
+        uint256 minAmountOut
+    ) private returns (uint256 amountOut) {
         uint256 n = hops.length;
         if (amountIn == 0) revert ZeroAmountIn();
         if (n == 0) revert NoHops();
@@ -140,7 +168,7 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
                     amount = SafeTransferLib.balanceOf(token, address(this)) - held;
                 }
                 if (kind == KIND_CONCENTRATED) _swapConcentrated(hop.pool, token, output, to, payer, amount);
-                else if (kind == KIND_V4) _swapV4(hops[i:next], token, to, payer, amount);
+                else if (kind == KIND_V4) _swapV4(hops[i:next], hookData, i, token, to, payer, amount);
                 else revert UnknownHopKind();
             }
 
@@ -242,11 +270,21 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
             && ((hop.native & NATIVE_OUT) != 0) == ((next.native & NATIVE_IN) != 0);
     }
 
-    function _swapV4(Hop[] calldata run, address tokenIn, address to, address payer, uint256 amount) private {
+    function _swapV4(
+        Hop[] calldata run,
+        bytes[] calldata hookData,
+        uint256 first,
+        address tokenIn,
+        address to,
+        address payer,
+        uint256 amount
+    ) private {
         if (amount == 0) revert ZeroAmountIn();
         if (amount > uint256(uint128(type(int128).max))) revert AmountTooLarge();
         address manager = run[0].pool;
-        bytes memory request = abi.encode(tokenIn, amount, payer, to, run);
+        bytes memory request = hookData.length == 0
+            ? abi.encode(tokenIn, amount, payer, to, run)
+            : abi.encode(tokenIn, amount, payer, to, run, hookData, first);
         bytes32 digest = keccak256(request);
         assembly ("memory-safe") {
             tstore(MANAGER_SLOT, manager)
@@ -272,6 +310,18 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         }
         (address tokenIn, uint256 amount, address payer, address to, Hop[] memory run) =
             abi.decode(request, (address, uint256, address, address, Hop[]));
+        bytes[] calldata hookData;
+        uint256 first;
+        assembly ("memory-safe") {
+            hookData.offset := 0
+            hookData.length := 0
+            if iszero(eq(calldataload(add(request.offset, 0x80)), PLAIN_RUN_OFFSET)) {
+                let at := add(request.offset, calldataload(add(request.offset, 0xa0)))
+                hookData.offset := add(at, 0x20)
+                hookData.length := calldataload(at)
+                first := calldataload(add(request.offset, 0xc0))
+            }
+        }
 
         bool nativeIn = (run[0].native & NATIVE_IN) != 0;
         address currency = nativeIn ? address(0) : tokenIn;
@@ -282,15 +332,15 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
             address next = (hop.native & NATIVE_OUT) != 0 ? address(0) : hop.tokenOut;
             if (next == currency) revert SameToken();
             bool zeroForOne = currency < next;
-            int256 delta = IEpsilonV4Manager(manager).swap(
-                IEpsilonV4Manager.PoolKey(
-                    zeroForOne ? currency : next, zeroForOne ? next : currency, hop.fee, hop.tickSpacing, hop.hooks
-                ),
-                IEpsilonV4Manager.SwapParams(
-                    zeroForOne, -int256(flowing), zeroForOne ? MIN_SQRT_RATIO + 1 : MAX_SQRT_RATIO - 1
-                ),
-                ""
+            IEpsilonV4Manager.PoolKey memory key = IEpsilonV4Manager.PoolKey(
+                zeroForOne ? currency : next, zeroForOne ? next : currency, hop.fee, hop.tickSpacing, hop.hooks
             );
+            IEpsilonV4Manager.SwapParams memory params = IEpsilonV4Manager.SwapParams(
+                zeroForOne, -int256(flowing), zeroForOne ? MIN_SQRT_RATIO + 1 : MAX_SQRT_RATIO - 1
+            );
+            int256 delta = hookData.length == 0
+                ? IEpsilonV4Manager(manager).swap(key, params, "")
+                : IEpsilonV4Manager(manager).swap(key, params, hookData[first + k]);
             (int256 spent, int256 got) =
                 zeroForOne ? (delta >> 128, int256(int128(delta))) : (int256(int128(delta)), delta >> 128);
             if (spent != -int256(flowing)) revert PartialSwap();
