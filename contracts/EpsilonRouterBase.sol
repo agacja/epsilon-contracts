@@ -479,11 +479,12 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
 
     function _isOrderReady(Order calldata order, uint256 currentPrice) internal view returns (bool) {
         if (order.triggerPrice == 0) return true;
-        uint256 band = (order.triggerPrice * triggerTolerancePpm) / PPM_DENOMINATOR;
+        uint256 band = FullMath.mulDiv(order.triggerPrice, triggerTolerancePpm, PPM_DENOMINATOR);
         if (order.makerTraits.isStopLoss()) {
-            return _stopReference(order, currentPrice) <= order.triggerPrice + band;
+            uint256 stopPrice = _stopReference(order, currentPrice);
+            unchecked { return stopPrice <= order.triggerPrice || stopPrice - order.triggerPrice <= band; }
         } else {
-            return currentPrice + band >= order.triggerPrice;
+            unchecked { return currentPrice >= order.triggerPrice - band; }
         }
     }
 
