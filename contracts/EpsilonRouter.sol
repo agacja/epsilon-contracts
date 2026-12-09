@@ -20,6 +20,7 @@ contract EpsilonRouter is EpsilonRouterBase {
     constructor(address feeCollector_, address permit2_, address verifier_, address weth_)
         EpsilonRouterBase(feeCollector_, permit2_, verifier_, weth_)
     {
+        if (feeCollector_ == address(0)) revert ZeroAddress();
         executionModule = address(new EpsilonRouterExecution(feeCollector_, permit2_, verifier_, weth_));
     }
 
@@ -411,6 +412,7 @@ contract EpsilonRouter is EpsilonRouterBase {
 
     function setProtocolFee(uint32 feePpm, address collector) external onlyOwnerOrManager {
         if (feePpm > PPM_DENOMINATOR) revert FeeTooHigh();
+        if (collector == address(0)) revert ZeroAddress();
         protocolFeePpm = feePpm;
         feeCollector = collector;
         _emitConfig(collector, feePpm);
