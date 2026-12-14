@@ -30,7 +30,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
 
     function executeDcaOrder(Order calldata order, bytes calldata signature, DcaExecutionParams calldata params, uint32 keeperFeePpm) external onlyDelegateCall nonReentrant whenNotPaused returns (uint256 amountOut) {
         if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
-        if (order.referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
+        if (order.integratorFeePpm > maxIntegratorFeePpm) revert IntegratorFeeTooHigh();
         _currentKeeperFeePpm = keeperFeePpm;
         _currentKeeperRecipient = address(0); // reset before the msg.sender-fallback read (multi-leg txs)
         bytes32 orderHash = hashOrder(order);
@@ -88,7 +88,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
             if (lastExecutionTime > 0 && block.timestamp < uint256(lastExecutionTime) + storedIntervalSeconds) revert IntervalNotPassed();
         }
 
-        uint256 currentPrice = _oraclePrice(order);
+        uint256 currentPrice = _executionPrice(order, orderHash);
         bool triggerLatched = data.triggerReached;
         if (order.triggerPrice > 0 && !triggerLatched && currentPrice > 0) {
             if (!_isOrderReady(order, currentPrice)) revert OrderNotReady();
@@ -142,6 +142,8 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
 
         bytes32 orderHash = hashOrder(order);
         address maker = order.maker;
+        // trusted and trust-keeper are established above: this fails only for an order pinned to another keeper
+        if (!_shouldSkipValidation(order, orderHash)) revert NotDesignatedKeeper();
 
         _validateOrderParams(order);
         _validateMatchSig(maker, orderHash, signature);
@@ -179,29 +181,31 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
         uint256 expectedAmountOut,
         uint256 minAmountOut,
         bool unwrapOut,
-        address referrer,
-        uint32 referralFeePpm,
+        address integrator,
+        uint32 integratorFeePpm,
         uint32 aggregationFeePpm,
         bool takeFeesInTokenIn,
         SwapRoutes calldata routes,
         IPermit2.PermitTransferFrom calldata permit,
-        bytes calldata signature
+        bytes calldata signature,
+        bytes calldata integratorData
     ) external payable onlyDelegateCall nonReentrant whenNotPaused returns (uint256 amountOut) {
         if (amountIn == 0) revert SwapWithZeroAmount();
         if (tokenIn == tokenOut) revert SameToken();
-        if (referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
-        if (uint256(referralFeePpm) + aggregationFeePpm > maxTotalFeePpm) revert TotalFeeTooHigh();
+        if (integratorFeePpm > maxIntegratorFeePpm) revert IntegratorFeeTooHigh();
+        if (uint256(integratorFeePpm) + aggregationFeePpm > maxTotalFeePpm) revert TotalFeeTooHigh();
         uint256 n = routes.targets.length;
         if (n == 0) revert EmptyRoutes();
         if (n != routes.callDatas.length || n != routes.amounts.length) revert LengthMismatch();
 
-        uint32 rPpm = referrer == address(0) ? 0 : referralFeePpm;
+        uint32 iPpm = integrator == address(0) ? 0 : integratorFeePpm;
         uint32 aPpm = aggregationFeeCollector == address(0) ? 0 : aggregationFeePpm;
-        _checkSwapFeeFloor(referrer, rPpm, aPpm);
-        uint256 referralFee; uint256 protocolFee; uint256 aggregationFee; uint256 amountToSwap;
+        _checkSwapFeeFloor(integrator, iPpm, aPpm);
+        if (iPpm | aPpm != 0) _checkFeeSide(tokenIn, tokenOut, takeFeesInTokenIn);
+        uint256 integratorFee; uint256 protocolFee; uint256 aggregationFee; uint256 amountToSwap;
         if (takeFeesInTokenIn) {
-            (referralFee, protocolFee, aggregationFee) = _directSwapFees(amountIn, rPpm, aPpm);
-            unchecked { amountToSwap = amountIn - referralFee - protocolFee - aggregationFee; }
+            (integratorFee, protocolFee, aggregationFee) = _directSwapFees(amountIn, iPpm, aPpm);
+            unchecked { amountToSwap = amountIn - integratorFee - protocolFee - aggregationFee; }
         } else {
             amountToSwap = amountIn;
         }
@@ -231,7 +235,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
         }
         if (takeFeesInTokenIn) {
             if (protocolFee > 0) tokenIn.safeTransfer(feeCollector, protocolFee);
-            if (referralFee > 0) tokenIn.safeTransfer(referrer, referralFee);
+            if (integratorFee > 0) tokenIn.safeTransfer(integrator, integratorFee);
             if (aggregationFee > 0) tokenIn.safeTransfer(aggregationFeeCollector, aggregationFee);
         }
 
@@ -249,11 +253,11 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
         if (takeFeesInTokenIn) {
             amountOut = grossOut;
         } else {
-            (referralFee, protocolFee, aggregationFee) = _directSwapFees(grossOut, rPpm, aPpm);
+            (integratorFee, protocolFee, aggregationFee) = _directSwapFees(grossOut, iPpm, aPpm);
             if (protocolFee > 0) tokenOut.safeTransfer(feeCollector, protocolFee);
-            if (referralFee > 0) tokenOut.safeTransfer(referrer, referralFee);
+            if (integratorFee > 0) tokenOut.safeTransfer(integrator, integratorFee);
             if (aggregationFee > 0) tokenOut.safeTransfer(aggregationFeeCollector, aggregationFee);
-            unchecked { amountOut = grossOut - referralFee - protocolFee - aggregationFee; }
+            unchecked { amountOut = grossOut - integratorFee - protocolFee - aggregationFee; }
         }
         amountOut = _captureSwapSurplus(tokenOut, amountOut, expectedAmountOut, minAmountOut);
         if (amountOut < minAmountOut) revert InsufficientOutput();
@@ -262,82 +266,7 @@ contract EpsilonRouterExecution is EpsilonRouterBase {
         } else {
             tokenOut.safeTransfer(msg.sender, amountOut);
         }
-        emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut, referrer, referralFee, aggregationFee, takeFeesInTokenIn ? tokenIn : tokenOut);
+        emit Swapped(msg.sender, tokenIn, tokenOut, amountIn, amountOut, integrator, integratorFee, aggregationFee, protocolFee, takeFeesInTokenIn ? tokenIn : tokenOut, integratorData);
     }
 
-    function matcherPullLeg(
-        Order calldata order,
-        bytes calldata signature,
-        uint256 fillAmount,
-        address recipient,
-        address keeperRecipient,
-        uint32 keeperFeePpm
-    ) external onlyDelegateCall nonReentrant whenNotPaused onlyAuthorizedMatcher returns (uint256 netToRecipient, uint256 oraclePrice) {
-        if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
-        _currentKeeperFeePpm = keeperFeePpm;
-        _currentKeeperRecipient = address(0);
-        if (fillAmount == 0) revert SwapWithZeroAmount();
-        _validateOrderParams(order);
-        _checkMatcherStrictFloor(order); // bit-233 stop orders fail CLOSED — the leg cannot enforce their floor
-        bytes32 orderHash = hashOrder(order);
-        _validateMatchSig(order.maker, orderHash, signature);
-        if (order.makerTraits.isExpired()) revert OrderExpired();
-
-        uint256 remaining = _checkRemainingMakingAmount(order, orderHash);
-        if (fillAmount > remaining) revert MatchAmountTooLarge();
-        _checkMatcherFillSize(order.tokenIn, fillAmount, remaining);
-        _checkMatcherEligible(order, orderHash, keeperRecipient, fillAmount);
-        oraclePrice = _oraclePrice(order);
-        if (order.triggerPrice != 0) {
-            if (oraclePrice == 0) revert OrderNotReady();
-            if (!_isOrderReady(order, oraclePrice)) revert OrderNotReady();
-        }
-
-        _invalidateOrder(order, orderHash, remaining, fillAmount, order.maker);
-        netToRecipient = _matcherDistribute(order.tokenIn, order.maker, recipient, fillAmount, order.referrer, order.referralFeePpm, keeperRecipient);
-    }
-
-    function matcherExecuteHybridLeg(
-        Order calldata order,
-        bytes calldata signature,
-        uint256 ringAmount,
-        uint256 overflowAmount,
-        address recipient,
-        address keeperRecipient,
-        SwapRoutes calldata overflowRoutes,
-        uint32 keeperFeePpm
-    ) external onlyDelegateCall nonReentrant whenNotPaused onlyAuthorizedMatcher returns (uint256 ringNet, uint256 overflowOut, uint256 oraclePrice) {
-        if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
-        _currentKeeperFeePpm = keeperFeePpm;
-        _currentKeeperRecipient = address(0);
-        if (ringAmount == 0) revert SwapWithZeroAmount();
-        _validateOrderParams(order);
-        _checkMatcherStrictFloor(order);
-        bytes32 orderHash = hashOrder(order);
-        _validateMatchSig(order.maker, orderHash, signature);
-        if (order.makerTraits.isExpired()) revert OrderExpired();
-        uint256 totalFill = ringAmount + overflowAmount;
-        uint256 remaining = _checkRemainingMakingAmount(order, orderHash);
-        if (totalFill > remaining) revert MatchAmountTooLarge();
-        _checkMatcherFillSize(order.tokenIn, totalFill, remaining);
-        _checkMatcherEligible(order, orderHash, keeperRecipient, totalFill);
-        oraclePrice = _oraclePrice(order);
-        if (order.triggerPrice != 0) {
-            if (oraclePrice == 0) revert OrderNotReady();
-            if (!_isOrderReady(order, oraclePrice)) revert OrderNotReady();
-        }
-        _invalidateOrder(order, orderHash, remaining, totalFill, order.maker);
-        ringNet = _matcherDistribute(order.tokenIn, order.maker, recipient, ringAmount, order.referrer, order.referralFeePpm, keeperRecipient);
-        _currentKeeperRecipient = keeperRecipient;
-        if (overflowAmount > 0) {
-            uint256 overflowValidation = _feeAdjustedAmount(order, overflowAmount);
-            overflowOut = _executeSwapRoutes(order, overflowRoutes, overflowAmount, overflowValidation);
-            bool skipValidation = _shouldSkipValidation(order, orderHash);
-            (uint8 decIn, uint8 decOut) = _orderPairDecimals(order);
-            OracleLib.validateSwapOutput(priceVerifier, order.tokenIn, order.tokenOut, overflowValidation, overflowOut, skipValidation ? 0 : _effectiveSlippage(order), order.makerTraits.isStopLoss(), skipValidation, decIn, decOut);
-            _enforceQuoteBoundedTrigger(order, oraclePrice, overflowAmount, overflowOut, _effectiveSlippage(order));
-            _finalizeFill(order, orderHash, order.maker, overflowAmount, overflowOut, oraclePrice, overflowValidation);
-            emit OrderFilled(orderHash, order.maker, keeperRecipient, overflowAmount, overflowOut, 0);
-        }
-    }
 }

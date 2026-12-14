@@ -18,13 +18,11 @@ interface IEpsilonRouterAdmin {
     function setAllowedTarget(address target, bool allowed) external;
     function setGlobalKeeper(address keeper, bool status) external;
     function setTrustedKeeper(address keeper, bool status) external;
-    function setAuthorizedMatcher(address matcher, bool allowed) external;
     function setProtocolFee(uint32 feePpm, address collector) external;
-    function setMaxReferralFee(uint32 feePpm) external;
+    function setMaxIntegratorFee(uint32 feePpm) external;
     function setMinExecutionValue(uint256 value) external;
     function setSurplusSplit(uint32 orderSplitPpm, uint32 directSwapSplitPpm) external;
     function setGlobalSurplusEnabled(bool enabled) external;
-    function setMatchingFee(uint32 matchingFeePpm) external;
 }
 
 
@@ -123,27 +121,14 @@ contract EpsilonManager is Ownable {
         }
     }
 
-    function setAuthorizedMatcher(address matcher, bool allowed) external onlyOwner {
-        router.setAuthorizedMatcher(matcher, allowed);
-    }
-
-    function setAuthorizedMatcherBatch(address[] calldata matchers, bool[] calldata allowed) external onlyOwner {
-        uint256 n = matchers.length;
-        if (allowed.length != n) revert LengthMismatch();
-        for (uint256 i; i < n; ) {
-            router.setAuthorizedMatcher(matchers[i], allowed[i]);
-            unchecked { ++i; }
-        }
-    }
-
     // ============ Fees / surplus ============
 
     function setProtocolFee(uint32 feePpm, address collector) external onlyOwner {
         router.setProtocolFee(feePpm, collector);
     }
 
-    function setMaxReferralFee(uint32 feePpm) external onlyOwner {
-        router.setMaxReferralFee(feePpm);
+    function setMaxIntegratorFee(uint32 feePpm) external onlyOwner {
+        router.setMaxIntegratorFee(feePpm);
     }
 
     function setMinExecutionValue(uint256 value) external onlyOwner {
@@ -156,10 +141,6 @@ contract EpsilonManager is Ownable {
 
     function setGlobalSurplusEnabled(bool enabled) external onlyOwner {
         router.setGlobalSurplusEnabled(enabled);
-    }
-
-    function setMatchingFee(uint32 matchingFeePpm) external onlyOwner {
-        router.setMatchingFee(matchingFeePpm);
     }
 
     function emergencyWithdraw(address token, address to, uint256 amount) external onlyOwner {

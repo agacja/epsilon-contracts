@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Ownable} from "solady/auth/Ownable.sol";
 import {FullMath} from "v3-core/libraries/FullMath.sol";
+import {PriceLib} from "./libraries/PriceLib.sol";
 import {IERC20Metadata} from "openzeppelin-contracts/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 
 interface IEpsilonTWAPOracle {
@@ -105,7 +106,7 @@ contract EpsilonOracleComposer is Ownable {
 
     // ============ CORE ============
 
-    /// @notice tokenOut per 1 tokenIn (smallest units); (0, address(0)) when no path.
+    /// @notice Value of one whole tokenIn in tokenOut, 18 decimals (PriceLib); (0, address(0)) when no path.
     function getDerivedPrice(address tokenIn, address tokenOut)
         external
         view
@@ -123,21 +124,20 @@ contract EpsilonOracleComposer is Ownable {
         address pinned = pairIntermediateOverride[keccak256(abi.encodePacked(t0, t1))];
         if (pinned != address(0)) {
             if (pinned == tokenIn || pinned == tokenOut) return (0, address(0), 0, 0);
-            uint8 d = _decimalsFor(pinned);
-            (price, first, second) = _compose(tokenIn, pinned, tokenOut, d);
+            (price, first, second) = _compose(tokenIn, pinned, tokenOut);
             return (price, price > 0 ? pinned : address(0), first, second);
         }
 
         if (intermediate0 != address(0) && intermediate0 != tokenIn && intermediate0 != tokenOut) {
-            (price, first, second) = _compose(tokenIn, intermediate0, tokenOut, _decimals0);
+            (price, first, second) = _compose(tokenIn, intermediate0, tokenOut);
             if (price > 0) return (price, intermediate0, first, second);
         }
         if (intermediate1 != address(0) && intermediate1 != tokenIn && intermediate1 != tokenOut) {
-            (price, first, second) = _compose(tokenIn, intermediate1, tokenOut, _decimals1);
+            (price, first, second) = _compose(tokenIn, intermediate1, tokenOut);
             if (price > 0) return (price, intermediate1, first, second);
         }
         if (intermediate2 != address(0) && intermediate2 != tokenIn && intermediate2 != tokenOut) {
-            (price, first, second) = _compose(tokenIn, intermediate2, tokenOut, _decimals2);
+            (price, first, second) = _compose(tokenIn, intermediate2, tokenOut);
             if (price > 0) return (price, intermediate2, first, second);
         }
         return (0, address(0), 0, 0);
@@ -165,12 +165,14 @@ contract EpsilonOracleComposer is Ownable {
         }
     }
 
-    /// @dev A leg whose pool exists but prices 0 right now (configured-but-broken, not unpriced).
+    /// @dev A route through `mid` that exists and gave no price: a leg whose pool exists but prices 0 right now
+    ///      (configured-but-broken), or two legs that both price while their product rounds to zero (under
+    ///      1e-18). Neither is an unpriced pair. Called only once the derived price came out 0.
     function _legBroken(address tokenIn, address mid, address tokenOut) internal view returns (bool) {
         (uint256 p1, address pool1) = twapOracle.tryGetTWAPPriceWithPool(tokenIn, mid);
         if (p1 == 0) return pool1 != address(0);
         (uint256 p2, address pool2) = twapOracle.tryGetTWAPPriceWithPool(mid, tokenOut);
-        return p2 == 0 && pool2 != address(0);
+        return p2 != 0 || pool2 != address(0);
     }
 
     /// @notice Off-chain inspector for the chosen intermediate.
@@ -180,31 +182,25 @@ contract EpsilonOracleComposer is Ownable {
     }
 
     /// @notice Quote the actual input amount through the same path as getDerivedPrice.
-    /// @dev Do not multiply the rounded per-whole-token price by amountIn: e.g. 4.7 cbBTC
-    /// units per ALB would become 4 and understate the output of every larger trade.
+    /// @dev The amount is carried through both legs, in the intermediate's base units between them, so each
+    /// rounding goes the caller's way (up for a settlement floor) instead of being baked into one product.
     /// The intermediate identifies a priced path even when a dust amount rounds to zero.
-    /// decIn is committed by the caller, as in the verifier's settlement entry points.
-    function getDerivedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, bool roundUp)
+    /// decIn and decOut are committed by the caller, as in the verifier's settlement entry points.
+    function getDerivedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, uint8 decOut, bool roundUp)
         external view returns (uint256 amountOut, address intermediate)
     {
         uint256 first;
         uint256 second;
         (, intermediate, first, second) = _derive(tokenIn, tokenOut);
         if (intermediate == address(0)) return (0, address(0));
-        uint256 unitIn = 10 ** uint256(decIn);
-        uint256 unitMid = 10 ** _decimalsFor(intermediate);
-        if (roundUp) {
-            uint256 amountMid = FullMath.mulDivRoundingUp(amountIn, first, unitIn);
-            amountOut = FullMath.mulDivRoundingUp(amountMid, second, unitMid);
-        } else {
-            uint256 amountMid = FullMath.mulDiv(amountIn, first, unitIn);
-            amountOut = FullMath.mulDiv(amountMid, second, unitMid);
-        }
+        uint256 decMid = _decimalsFor(intermediate);
+        uint256 amountMid = PriceLib.toAmount(amountIn, first, decIn, decMid, roundUp);
+        amountOut = PriceLib.toAmount(amountMid, second, decMid, decOut, roundUp);
     }
 
     // ============ INTERNAL ============
 
-    function _compose(address tokenIn, address intermediate, address tokenOut, uint8 interDecimals)
+    function _compose(address tokenIn, address intermediate, address tokenOut)
         internal
         view
         returns (uint256 price, uint256 first, uint256 second)
@@ -215,11 +211,11 @@ contract EpsilonOracleComposer is Ownable {
         second = oracle.tryGetTWAPPrice(intermediate, tokenOut);
         if (second == 0) return (0, 0, 0);
 
-        // Keep the legacy public price and signed trigger units unchanged.
-        price = FullMath.mulDiv(first, second, 10 ** interDecimals);
+        // both legs are 18-decimal prices (PriceLib), so their product is one too: no token decimals involved
+        price = FullMath.mulDiv(first, second, PriceLib.PRICE_UNIT);
     }
 
-    /// @dev Returns 0 for an unregistered address, making _compose return 0 (no path).
+    /// @dev Decimals of a registered intermediate, pinned at deploy. An override can only name a registered one.
     function _decimalsFor(address inter) internal view returns (uint8) {
         if (inter == intermediate0) return _decimals0;
         if (inter == intermediate1) return _decimals1;

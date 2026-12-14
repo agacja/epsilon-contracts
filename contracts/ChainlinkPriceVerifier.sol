@@ -5,6 +5,7 @@ import {Ownable} from "solady/auth/Ownable.sol";
 import {FullMath} from "v3-core/libraries/FullMath.sol";
 import {IERC20Metadata} from "openzeppelin-contracts/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {IChainlinkAggregator} from "./interfaces/IChainlinkAggregator.sol";
+import {PriceLib} from "./libraries/PriceLib.sol";
 
 interface IEpsilonTWAPOracle {
     function isTWAPAvailable(address tokenIn, address tokenOut) external view returns (bool);
@@ -18,14 +19,15 @@ interface IEpsilonOracleComposer {
     function getDerivedPrice(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate);
     function getDerivedPriceStatus(address tokenIn, address tokenOut) external view returns (uint256 price, address intermediate, bool degraded);
     function derivedPriceSlippagePpmBonus() external view returns (uint32);
-    function getDerivedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, bool roundUp)
+    function getDerivedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, uint8 decOut, bool roundUp)
         external view returns (uint256 amountOut, address intermediate);
 }
 
 /// @title  ChainlinkPriceVerifier
 /// @notice Chainlink-backed drop-in for EpsilonPriceVerifier (same external ABI).
-/// @dev decIn/decOut args are router-committed decimals pinned at registration;
-///      the no-decimals overloads read live decimals and are tooling-only.
+/// @dev A price is 18-decimal and carries no token decimals (PriceLib). The decIn/decOut args are the
+///      router-committed decimals pinned at registration: they turn a price into amounts in the settlement
+///      checks. The no-decimals overloads read live decimals and are tooling-only.
 contract ChainlinkPriceVerifier is Ownable {
 
     // PPM (1e6) denominator — matches EpsilonRouter (1 bps = 100 ppm).
@@ -59,8 +61,9 @@ contract ChainlinkPriceVerifier is Ownable {
     /// @notice Pair must resolve to a price: a zero (unpriced) result reverts instead of filling quote-bounded.
     mapping(bytes32 => bool) public pairMustBePriced;
 
+    // A floor only: under a minute every read would be stale. No ceiling: a 24/5 equity feed pauses 48-55h over a
+    // weekend and longer over a holiday (81.6h over Labor Day 2026), so the owner sets each feed's limit.
     uint32 internal constant MIN_STALENESS = 60;
-    uint32 internal constant MAX_STALENESS = 172_800; // 48h
     uint256 internal constant MIN_SEQUENCER_GRACE = 300;
     uint256 internal constant MAX_SEQUENCER_GRACE = 86_400;
     uint256 internal constant PROBE_GAS = 300_000; // a mistyped address must fail cheaply, not burn the transaction
@@ -132,7 +135,7 @@ contract ChainlinkPriceVerifier is Ownable {
                             _composer, abi.encodeCall(IEpsilonOracleComposer.getDerivedPriceStatus, (address(1), address(2))), PROBE_GAS, 3
                         )
                         || !_answers(
-                            _composer, abi.encodeCall(IEpsilonOracleComposer.getDerivedQuote, (address(1), address(2), 1, 18, false)), PROBE_GAS, 2
+                            _composer, abi.encodeCall(IEpsilonOracleComposer.getDerivedQuote, (address(1), address(2), 1, 18, 18, false)), PROBE_GAS, 2
                         )
                 )
         ) revert InvalidOracle();
@@ -195,7 +198,7 @@ contract ChainlinkPriceVerifier is Ownable {
 
     function setFeedMaxStaleness(address token, uint32 seconds_) external onlyOwner {
         if (token == address(0)) revert AddressZero();
-        if (seconds_ < MIN_STALENESS || seconds_ > MAX_STALENESS) revert InvalidStaleness();
+        if (seconds_ < MIN_STALENESS) revert InvalidStaleness();
         feedMaxStaleness[token] = seconds_;
         emit FeedMaxStalenessSet(token, seconds_);
     }
@@ -207,7 +210,7 @@ contract ChainlinkPriceVerifier is Ownable {
     }
 
     function setDefaultMaxStaleness(uint32 _seconds) external onlyOwner {
-        if (_seconds < MIN_STALENESS || _seconds > MAX_STALENESS) revert InvalidStaleness();
+        if (_seconds < MIN_STALENESS) revert InvalidStaleness();
         defaultMaxStaleness = _seconds;
         emit DefaultMaxStalenessSet(_seconds);
     }
@@ -316,19 +319,19 @@ contract ChainlinkPriceVerifier is Ownable {
     // ============ PRICE ============
 
     /// @notice Amount-aware composed TWAP quote, or intermediate=0 when a direct source wins.
-    /// @dev Used for settlement references without changing the legacy signed price units.
-    function getComposedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, bool roundUp)
+    /// @dev The quote the settlement check of a composed pair uses, for tooling: the amount through both legs.
+    function getComposedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, uint8 decOut, bool roundUp)
         external view returns (uint256 amountOut, address intermediate)
     {
         _requireSequencerUp();
         (bool chainlink, bool twap) = _selectOracle(tokenIn, tokenOut);
         if (chainlink || twap || address(oracleComposer) == address(0)) return (0, address(0));
-        return oracleComposer.getDerivedQuote(tokenIn, tokenOut, amountIn, decIn, roundUp);
+        return oracleComposer.getDerivedQuote(tokenIn, tokenOut, amountIn, decIn, decOut, roundUp);
     }
 
     /// @dev degraded: pair HAS a configured source that is unreadable right now
     ///      — distinct from unconfigured, which returns (0, false).
-    function _resolvePriceDetailed(address tokenIn, address tokenOut, uint8 decimalsOut, bool settlement)
+    function _resolvePriceDetailed(address tokenIn, address tokenOut, bool settlement)
         internal
         view
         returns (uint256 price, bool direct, address intermediate, bool degraded)
@@ -337,7 +340,9 @@ contract ChainlinkPriceVerifier is Ownable {
         bool prefersTWAP = pairPrefersTWAP[_getPairKey(tokenIn, tokenOut)];
 
         if (hasChainlink && !prefersTWAP) {
-            return (_getChainlinkPriceInternal(tokenIn, tokenOut, decimalsOut), true, address(0), false);
+            price = _getChainlinkPriceInternal(tokenIn, tokenOut);
+            // both feeds answered: a price that rounds to zero is a priced pair, not an unpriced one
+            return (price, true, address(0), price == 0);
         }
         if (address(twapOracle) != address(0)) {
             // pool != 0 with price 0 = configured-but-broken, not unpriced
@@ -352,7 +357,8 @@ contract ChainlinkPriceVerifier is Ownable {
         }
         // TWAP-preferred but unavailable: Chainlink still beats the composed path
         if (hasChainlink) {
-            return (_getChainlinkPriceInternal(tokenIn, tokenOut, decimalsOut), true, address(0), false);
+            price = _getChainlinkPriceInternal(tokenIn, tokenOut);
+            return (price, true, address(0), price == 0);
         }
         if (address(oracleComposer) != address(0)) {
             bool composedDegraded;
@@ -363,32 +369,34 @@ contract ChainlinkPriceVerifier is Ownable {
         return (0, false, address(0), degraded);
     }
 
-    /// @notice Settlement price read; decOut is router-committed. 0 = no oracle path. The only read that checks a TWAP pair's spot against its TWAP.
-    function getPrice(address tokenIn, address tokenOut, uint8 /*decIn*/, uint8 decOut) external view returns (uint256 price) {
-        return _getPrice(tokenIn, tokenOut, decOut, true);
+    /// @notice Settlement price read, in PriceLib's unit (18 decimals, no token decimals in it, so the two committed
+    ///         decimals the router passes are not needed). 0 = no oracle path. The only read that checks a TWAP
+    ///         pair's spot against its TWAP.
+    function getPrice(address tokenIn, address tokenOut, uint8 /*decIn*/, uint8 /*decOut*/) external view returns (uint256 price) {
+        return _getPrice(tokenIn, tokenOut, true);
     }
 
-    /// @notice Tooling overload (live decimals); never on the settlement path, and without the spot-against-TWAP check.
+    /// @notice Tooling overload: the same price, without the spot-against-TWAP check; never on the settlement path.
     function getPrice(address tokenIn, address tokenOut) external view returns (uint256 price) {
-        return _getPrice(tokenIn, tokenOut, IERC20Metadata(tokenOut).decimals(), false);
+        return _getPrice(tokenIn, tokenOut, false);
     }
 
-    function _getPrice(address tokenIn, address tokenOut, uint8 decimalsOut, bool settlement) internal view returns (uint256 price) {
+    function _getPrice(address tokenIn, address tokenOut, bool settlement) internal view returns (uint256 price) {
         _requireSequencerUp();
         bool degraded;
-        (price, , , degraded) = _resolvePriceDetailed(tokenIn, tokenOut, decimalsOut, settlement);
+        (price, , , degraded) = _resolvePriceDetailed(tokenIn, tokenOut, settlement);
         // fail closed: returning 0 would downgrade a broken pair to quote-bounded fills
         if (degraded) revert OracleDegraded();
         if (price == 0 && pairMustBePriced[_getPairKey(tokenIn, tokenOut)]) revert RequiredPairUnpriced();
     }
 
-    function _getChainlinkPriceInternal(address tokenIn, address tokenOut, uint8 decimalsOut) internal view returns (uint256 price) {
+    function _getChainlinkPriceInternal(address tokenIn, address tokenOut) internal view returns (uint256 price) {
         uint256 pIn18 = _chainlinkUsdPrice18(tokenIn);
         uint256 pOut18 = _chainlinkUsdPrice18(tokenOut);
         if (pIn18 == 0 || pOut18 == 0) revert InvalidPrice();
 
-        // price = (USD/tokenIn) / (USD/tokenOut) * 10^decOut; 1e18 scales cancel
-        price = FullMath.mulDiv(pIn18, 10 ** decimalsOut, pOut18);
+        // price = (USD per tokenIn) / (USD per tokenOut), with 18 decimals: no token decimals involved
+        price = FullMath.mulDiv(pIn18, PriceLib.PRICE_UNIT, pOut18);
     }
 
     /// @notice Settlement swap validation; committed decimals, reverts SlippageTooHigh.
@@ -439,7 +447,7 @@ contract ChainlinkPriceVerifier is Ownable {
 
         if (useTWAP) {
             // output bound only: the spot check ran in the settlement price read, on the state before the routes
-            uint256 expectedOut = FullMath.mulDiv(amountIn, twapOracle.getTWAPPrice(tokenIn, tokenOut), 10 ** uint256(decIn));
+            uint256 expectedOut = PriceLib.toAmount(amountIn, twapOracle.getTWAPPrice(tokenIn, tokenOut), decIn, decOut, false);
             if (amountOut < FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - maxSlippage, PPM_DENOMINATOR)) {
                 revert TWAPDeviationTooHigh();
             }
@@ -451,7 +459,7 @@ contract ChainlinkPriceVerifier is Ownable {
         }
 
         if (address(oracleComposer) != address(0)) {
-            (uint256 expectedOut, address intermediate) = oracleComposer.getDerivedQuote(tokenIn, tokenOut, amountIn, decIn, true);
+            (uint256 expectedOut, address intermediate) = oracleComposer.getDerivedQuote(tokenIn, tokenOut, amountIn, decIn, decOut, true);
             if (intermediate != address(0)) {
                 uint32 bonus = oracleComposer.derivedPriceSlippagePpmBonus();
                 uint256 effectiveSlippage = maxSlippage + bonus;

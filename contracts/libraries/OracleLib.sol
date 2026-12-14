@@ -3,13 +3,8 @@ pragma solidity 0.8.28;
 
 import {IOracleAdapter} from "../interfaces/IOracleAdapter.sol";
 
-interface IComposedQuoteVerifier {
-    function getComposedQuote(address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, bool roundUp)
-        external view returns (uint256 amountOut, address intermediate);
-}
-
 interface IEpsilonPriceVerifier {
-    /// @return price tokenOut-per-tokenIn (tokenOut smallest units); 0 = no oracle path.
+    /// @return price value of one whole tokenIn in tokenOut, 18 decimals (PriceLib); 0 = no oracle path.
     /// @dev decIn/decOut are router-committed, pinned at registration — never live decimals().
     function getPrice(address tokenIn, address tokenOut, uint8 decIn, uint8 decOut) external view returns (uint256);
     function validateSwap(
@@ -25,20 +20,6 @@ library OracleLib {
     error PriceTooHigh();
     error PriceVerifierNotSet();
     error NoOracleAvailable();
-
-    /// @dev Optional precise quote for coarse composed prices. An unavailable reference must
-    /// never create fictitious surplus; callers skip optional capture when this returns false.
-    function composedQuote(address verifier, address tokenIn, address tokenOut, uint256 amountIn, uint8 decIn, bool roundUp)
-        internal view returns (uint256 amountOut, bool available)
-    {
-        try IComposedQuoteVerifier(verifier).getComposedQuote(tokenIn, tokenOut, amountIn, decIn, roundUp)
-            returns (uint256 quote, address intermediate)
-        {
-            return (quote, intermediate != address(0));
-        } catch {
-            return (0, false);
-        }
-    }
 
     /// @return price 0 when no oracle path exists at all (see `degraded`).
     /// @return degraded Primary reverted and no fallback answered — callers must fail closed.

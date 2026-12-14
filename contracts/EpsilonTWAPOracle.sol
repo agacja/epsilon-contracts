@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Ownable} from "solady/auth/Ownable.sol";
 import {TickMath} from "v3-core/libraries/TickMath.sol";
 import {FullMath} from "v3-core/libraries/FullMath.sol";
+import {PriceLib} from "./libraries/PriceLib.sol";
 import {IERC20Metadata} from "openzeppelin-contracts/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 
 interface IUniswapV3Pool {
@@ -161,55 +162,32 @@ contract EpsilonTWAPOracle is Ownable {
         return getBestPool(tokenIn, tokenOut) != address(0);
     }
     
-    /// @notice Get TWAP price - amount of tokenOut for 1 tokenIn (in tokenOut's smallest unit)
+    /// @notice TWAP price: the value of one whole tokenIn in tokenOut, 18 decimals (PriceLib)
     function getTWAPPrice(address tokenIn, address tokenOut) external view returns (uint256 price) {
         address pool = getBestPool(tokenIn, tokenOut);
         if (pool == address(0)) revert PoolNotFound();
 
-        uint160 sqrtPriceX96TWAP = _getSqrtPriceX96TWAP(IUniswapV3Pool(pool));
-
-        (address token0, ) = tokenIn < tokenOut ? (tokenIn, tokenOut) : (tokenOut, tokenIn);
-
-        uint8 decimalsIn = IERC20Metadata(tokenIn).decimals();
-
-        if (uint256(sqrtPriceX96TWAP) >= (1 << 128)) {
-            uint256 priceX128 = FullMath.mulDiv(uint256(sqrtPriceX96TWAP), uint256(sqrtPriceX96TWAP), 1 << 64);
-            if (tokenIn == token0) {
-                price = FullMath.mulDiv(priceX128, 10 ** decimalsIn, 1 << 128);
-            } else {
-                price = FullMath.mulDiv(1 << 128, 10 ** decimalsIn, priceX128);
-            }
-        } else {
-            uint256 priceX192 = uint256(sqrtPriceX96TWAP) * uint256(sqrtPriceX96TWAP);
-            if (tokenIn == token0) {
-                price = FullMath.mulDiv(priceX192, 10 ** decimalsIn, uint256(1) << 192);
-            } else {
-                price = FullMath.mulDiv(uint256(1) << 192, 10 ** decimalsIn, priceX192);
-            }
-        }
-
-        if (price == 0) revert InvalidPrice();
+        price = _priceFromSqrtX96(_getSqrtPriceX96TWAP(IUniswapV3Pool(pool)), tokenIn, tokenOut);
     }
-    
-    /// @notice Get current spot price - amount of tokenOut for 1 tokenIn (in tokenOut's smallest unit)
+
+    /// @notice Current spot price: the value of one whole tokenIn in tokenOut, 18 decimals (PriceLib)
     function getSpotPrice(address tokenIn, address tokenOut) external view returns (uint256 price) {
         address pool = getBestPool(tokenIn, tokenOut);
         if (pool == address(0)) revert PoolNotFound();
 
         (uint160 sqrtPriceX96Spot, , , , , , ) = IUniswapV3Pool(pool).slot0();
 
-        uint256 priceX192 = uint256(sqrtPriceX96Spot) * uint256(sqrtPriceX96Spot);
+        price = _priceFromSqrtX96(sqrtPriceX96Spot, tokenIn, tokenOut);
+    }
 
-        (address token0, ) = tokenIn < tokenOut ? (tokenIn, tokenOut) : (tokenOut, tokenIn);
-
-        uint8 decimalsIn = IERC20Metadata(tokenIn).decimals();
-
-        if (tokenIn == token0) {
-            price = FullMath.mulDiv(priceX192, 10 ** decimalsIn, uint256(1) << 192);
-        } else {
-            price = FullMath.mulDiv(uint256(1) << 192, 10 ** decimalsIn, priceX192);
-        }
-
+    function _priceFromSqrtX96(uint160 sqrtPriceX96, address tokenIn, address tokenOut)
+        internal view
+        returns (uint256 price)
+    {
+        // the pool's ratio is in base units: both tokens' decimals turn it into the 18-decimal price
+        price = PriceLib.fromSqrtPriceX96(
+            sqrtPriceX96, tokenIn < tokenOut, IERC20Metadata(tokenIn).decimals(), IERC20Metadata(tokenOut).decimals()
+        );
         if (price == 0) revert InvalidPrice();
     }
 
@@ -252,9 +230,9 @@ contract EpsilonTWAPOracle is Ownable {
 
         uint256 twapPrice = this.getTWAPPrice(tokenIn, tokenOut);
 
-        uint8 decimalsIn = IERC20Metadata(tokenIn).decimals();
-
-        uint256 expectedOut = FullMath.mulDiv(amountIn, twapPrice, 10 ** decimalsIn);
+        uint256 expectedOut = PriceLib.toAmount(
+            amountIn, twapPrice, IERC20Metadata(tokenIn).decimals(), IERC20Metadata(tokenOut).decimals(), false
+        );
         
         uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - maxSlippagePpm, PPM_DENOMINATOR);
         

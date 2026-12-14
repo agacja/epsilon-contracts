@@ -10,6 +10,7 @@ import {InvalidationLib} from "./libraries/InvalidationLib.sol";
 import {RemainingInvalidatorLib, RemainingInvalidator} from "./libraries/RemainingInvalidatorLib.sol";
 import {TraitsLib, MakerTraits} from "./libraries/TraitsLib.sol";
 import {OracleLib} from "./libraries/OracleLib.sol";
+import {PriceLib} from "./libraries/PriceLib.sol";
 import {Order} from "./OrderTypes.sol";
 import {FullMath} from "v3-core/libraries/FullMath.sol";
 
@@ -87,7 +88,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
 
     // ──────────────────── Constants / immutables ────────────────────
 
-    bytes32 internal constant ORDER_TYPEHASH = keccak256("Order(uint256 salt,address maker,address receiver,address tokenIn,address tokenOut,uint256 amountIn,uint256 triggerPrice,uint256 triggerAmountOut,uint256 makerTraits,address referrer,uint32 referralFeePpm)");
+    bytes32 internal constant ORDER_TYPEHASH = keccak256("Order(uint256 salt,address maker,address receiver,address tokenIn,address tokenOut,uint256 amountIn,uint256 triggerPrice,uint256 triggerAmountOut,uint256 makerTraits,address integrator,uint32 integratorFeePpm,bytes32 integratorData)");
     uint256 internal constant PPM_DENOMINATOR = 1_000_000;
     uint256 internal constant MAX_EFFECTIVE_SLIPPAGE_PPM = 900_000;
     uint256 internal constant TRAIL_PPM_OFFSET = 128;
@@ -95,13 +96,9 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     uint256 internal constant TRAIL_INITIALIZED_BIT = 152;
     bytes4 internal constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant MAX_TOKEN_DECIMALS = 36;
-    uint256 internal constant MIN_FULL_FILL_PPM = 980_000;
-    /// @dev A scalar price under this has fewer than four significant digits; the stop trigger of a composed
-    ///      pair then uses its amount-aware quote.
-    uint256 internal constant COARSE_PRICE_BELOW = 1_000;
-    /// @dev A scalar price under this truncates more than 1 ppm: surplus is then measured against the
-    ///      amount-aware quote, or not taken when the pair has none.
-    uint256 internal constant SURPLUS_SCALAR_MIN = 1_000_000;
+    /// @dev A price under this truncates more than 1 ppm, which would read as surplus: none is taken. In the
+    ///      18-decimal unit that is a pair worth under 1e-12 tokenOut per tokenIn.
+    uint256 internal constant SURPLUS_PRICE_MIN = 1_000_000;
 
     IPermit2 public immutable PERMIT2;
     IWETH public immutable WETH;
@@ -120,8 +117,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
 
     uint32 public protocolFeePpm = 100_000;
     uint32 public maxKeeperFeePpm = 50_000;
-    uint32 public maxReferralFeePpm = 10_000;
-    uint32 public matchingFeePpm = 100_000;
+    uint32 public maxIntegratorFeePpm = 10_000;
     uint32 public triggerTolerancePpm = 3_000;
     uint32 public globalDefaultSlippagePpm = 30_000;
     address public priceVerifier;
@@ -144,7 +140,6 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     mapping(address => bool) public allowedTargets;
     mapping(address => bool) public globalKeepers;
     mapping(address => bool) public trustedKeepers;
-    mapping(address => bool) public authorizedMatchers;
 
 
     uint32 transient _currentKeeperFeePpm;
@@ -156,6 +151,9 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     /// @dev Stored as decimals+1; 0 = never observed.
     mapping(address => uint8) internal _decimalsPlus1;
     mapping(address => uint256) public minExecutionAmount;
+    /// @dev The fee-token order (setFeeTokenOrder), and each listed token's place in it: 1 first, 0 = not listed.
+    address[] internal _feeTokenOrder;
+    mapping(address => uint256) internal _feeTokenRank;
 
     // ───────────────────────── Events ─────────────────────────
 
@@ -181,12 +179,18 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     event Unpaused(address account);
     event PriceVerifierSet(address indexed verifier);
     event DesignatedKeeperSet(bytes32 indexed orderHash, address indexed keeper);
-    event Swapped(address indexed user, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, address referrer, uint256 referralFee, uint256 aggregationFee, address feeToken);
+    /// @dev integratorFee, aggregationFee and protocolFee are what the integrator, aggregationFeeCollector and
+    ///      feeCollector received, in feeToken: together they are everything the swap was charged.
+    ///      integratorData is the caller's own tag, which the router does not read.
+    event Swapped(address indexed user, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, address integrator, uint256 integratorFee, uint256 aggregationFee, uint256 protocolFee, address feeToken, bytes integratorData);
+    /// @dev Emitted on every order fill, before its OrderFilled. integratorFee, keeperFee and protocolFee are what
+    ///      the integrator, the keeper and feeCollector received, in feeToken: together they are everything the
+    ///      fill was charged. integratorData is the tag the maker signed.
+    event OrderFeesPaid(bytes32 indexed orderHash, address indexed integrator, address feeToken, uint256 integratorFee, uint256 keeperFee, uint256 protocolFee, bytes32 integratorData);
     event SurplusCaptured(bytes32 indexed orderHash, address indexed token, uint256 surplusAmount, uint256 protocolShare, uint256 userShare);
     event PostHookExecuted(bytes32 indexed orderHash, address indexed hookAddress, bool success);
     event PostHookSet(bytes32 indexed orderHash, address indexed hookAddress);
     event GlobalSurplusToggled(bool enabled);
-    event MatcherAuthorized(address indexed matcher, bool allowed);
     event ManagerSet(address indexed manager);
     event AggregationFeeCollectorSet(address indexed collector);
     event MaxTotalFeePpmSet(uint32 ppm);
@@ -218,7 +222,7 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     error SwapFailed();
     error FeeTooHigh();
     error InvalidatedOrder();
-    error ReferralFeeTooHigh();
+    error IntegratorFeeTooHigh();
     error ReentrancyDetected();
     error ZeroAddress();
     error ExecutionTooSmall();
@@ -234,20 +238,14 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     error TrustedExecutionNotAllowed();
     error InsufficientOutput();
     error SurplusSplitTooHigh();
-    error MatchAmountTooLarge();
-    error StrictFloorUnmatchable();
-    error NotAuthorizedMatcher();
     error NotOwnerOrManager();
     error EmptyRoutes();
     error RouteAmountMismatch();
     error TotalFeeTooHigh();
     error UnsupportedDecimals();
-    error DecimalsNotObserved();
     error SwapFeeTooLow();
-    error OrderTypeUnmatchable();
-    error FloorRequired();
-    error FullFillRequired();
     error PostHookGasTooLow();
+    error WrongFeeSide();
 
     modifier onlyOwnerOrManager() {
         if (msg.sender != owner() && msg.sender != manager) revert NotOwnerOrManager();
@@ -278,11 +276,11 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
 
     function _domainNameAndVersion() internal pure override returns (string memory name, string memory version) {
         name = "EpsilonRouter";
-        version = "7";
+        version = "8";
     }
 
     function hashOrder(Order calldata order) public view returns (bytes32) {
-        return _hashTypedData(keccak256(abi.encode(ORDER_TYPEHASH, order.salt, order.maker, order.receiver, order.tokenIn, order.tokenOut, order.amountIn, order.triggerPrice, order.triggerAmountOut, MakerTraits.unwrap(order.makerTraits), order.referrer, order.referralFeePpm)));
+        return _hashTypedData(keccak256(abi.encode(ORDER_TYPEHASH, order.salt, order.maker, order.receiver, order.tokenIn, order.tokenOut, order.amountIn, order.triggerPrice, order.triggerAmountOut, MakerTraits.unwrap(order.makerTraits), order.integrator, order.integratorFeePpm, order.integratorData)));
     }
 
     function _validateKeeper(bytes32 orderHash) internal view {
@@ -295,71 +293,26 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         }
     }
 
+    /// @dev The one rule of the trust-keeper trait (bit 228): the maker signed the bit, the caller is a trusted
+    ///      keeper, and it is the order's designated keeper when the order has one. Such an execution consults
+    ///      no oracle (_executionPrice).
     function _shouldSkipValidation(Order calldata order, bytes32 orderHash) internal view returns (bool) {
         if (!order.makerTraits.trustKeeper()) return false;
 
         address keeper = designatedKeeper[orderHash];
-        return keeper != address(0) && msg.sender == keeper && trustedKeepers[msg.sender];
+        return trustedKeepers[msg.sender] && (keeper == address(0) || msg.sender == keeper);
     }
 
-    modifier onlyAuthorizedMatcher() {
-        if (!authorizedMatchers[msg.sender]) revert NotAuthorizedMatcher();
-        _;
-    }
-
-    function _checkMatcherStrictFloor(Order calldata order) internal pure {
-        if (!order.makerTraits.strictTriggerFloor()) return;
-        if (
-            order.triggerAmountOut == 0
-                || order.makerTraits.isStopLoss()
-                || order.makerTraits.isTrailing()
-        ) revert StrictFloorUnmatchable();
-    }
-
-    function _checkMatcherEligible(Order calldata order, bytes32 orderHash, address keeperRecipient, uint256 fillAmount)
-        internal
-        view
-    {
-        MakerTraits traits = order.makerTraits;
-        // a matched leg pays the receiver in WETH and cannot unwrap it
-        if (
-            traits.isStopLoss() || traits.isTrailing() || traits.allowMultipleFills() || traits.hasPostHook()
-                || (traits.unwrapWeth() && order.tokenOut == address(WETH))
-        ) {
-            revert OrderTypeUnmatchable();
+    /// @dev Price an execution is held to. A trusted execution gets 0 without reading the oracle and so runs as
+    ///      on a pair that has no oracle price: no trigger check and no output check against the oracle, the
+    ///      signed floor binding (stops included), a trigger without a floor refused, a trailing stop held to
+    ///      its trail floor, no surplus capture. The tokens' decimals are committed as the oracle read commits them.
+    function _executionPrice(Order calldata order, bytes32 orderHash) internal returns (uint256) {
+        if (_shouldSkipValidation(order, orderHash)) {
+            _orderPairDecimals(order);
+            return 0;
         }
-        address designated = designatedKeeper[orderHash];
-        if (designated != address(0) && designated != keeperRecipient) revert NotDesignatedKeeper();
-        // a bit-invalidator order is spent by any fill and the rest is forfeited: a pull may leave at most the 2% the keeper tolerated
-        if (traits.useBitInvalidator() && fillAmount * PPM_DENOMINATOR < order.amountIn * MIN_FULL_FILL_PPM) {
-            revert FullFillRequired();
-        }
-    }
-
-    function _matcherDistribute(
-        address token,
-        address from,
-        address to,
-        uint256 amount,
-        address referrer,
-        uint32 referralFeePpm,
-        address keeperRecipient
-    ) internal returns (uint256 netAmount) {
-        if (referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
-        token.safeTransferFrom(from, address(this), amount);
-        uint256 pFee; uint256 kFee; uint256 rFee;
-        uint32 kFeePpm = _currentKeeperFeePpm;
-        uint32 rPpm = referrer == address(0) ? 0 : referralFeePpm;
-        unchecked {
-            kFee = (amount * kFeePpm) / PPM_DENOMINATOR;
-            rFee = (amount * rPpm) / PPM_DENOMINATOR;
-            pFee = ((kFee + rFee) * matchingFeePpm) / PPM_DENOMINATOR;
-        }
-        if (pFee > 0) token.safeTransfer(feeCollector, pFee);
-        if (kFee > 0) token.safeTransfer(keeperRecipient, kFee);
-        if (rFee > 0 && referrer != address(0)) token.safeTransfer(referrer, rFee);
-        unchecked { netAmount = amount - pFee - kFee - rFee; }
-        token.safeTransfer(to, netAmount);
+        return _oraclePrice(order);
     }
 
     function _verifySignature(address maker, bytes32 orderHash, bytes calldata signature) internal view {
@@ -386,12 +339,6 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
 
     function _decimalsOf(address token) internal view returns (uint256) {
         return IERC20Metadata(token).decimals();
-    }
-
-    function _decimalsCommitted(address token) internal view returns (uint256) {
-        uint8 d = _decimalsPlus1[token];
-        if (d == 0) revert DecimalsNotObserved();
-        return uint256(d) - 1;
     }
 
     function _decimalsCached(address token) internal returns (uint256) {
@@ -430,18 +377,10 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         return normalizedAmount >= minExecutionValue;
     }
 
-    function _checkMatcherFillSize(address token, uint256 fillAmount, uint256 remaining) internal view {
-        uint256 dec = _decimalsCommitted(token);
-        if (_meetsExecutionFloor(token, fillAmount, dec)) return;
-        if (fillAmount == remaining) return; // completion fill
-        if (!_meetsExecutionFloor(token, remaining, dec)) return; // dust remainder
-        revert ExecutionTooSmall();
-    }
-
     function _validateOrderParams(Order calldata order) internal {
         _checkExecutionSize(order.tokenIn, order.amountIn);
-        if (order.referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
-        if (order.referralFeePpm > 0 && order.referrer == address(0)) revert ZeroAddress();
+        if (order.integratorFeePpm > maxIntegratorFeePpm) revert IntegratorFeeTooHigh();
+        if (order.integratorFeePpm > 0 && order.integrator == address(0)) revert ZeroAddress();
         if (order.maker == address(0) || order.tokenIn == address(0) || order.tokenOut == address(0)) revert ZeroAddress();
         if (order.tokenIn == order.tokenOut) revert SameToken();
 
@@ -481,22 +420,10 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         if (order.triggerPrice == 0) return true;
         uint256 band = FullMath.mulDiv(order.triggerPrice, triggerTolerancePpm, PPM_DENOMINATOR);
         if (order.makerTraits.isStopLoss()) {
-            uint256 stopPrice = _stopReference(order, currentPrice);
-            unchecked { return stopPrice <= order.triggerPrice || stopPrice - order.triggerPrice <= band; }
+            unchecked { return currentPrice <= order.triggerPrice || currentPrice - order.triggerPrice <= band; }
         } else {
             unchecked { return currentPrice >= order.triggerPrice - band; }
         }
-    }
-
-    /// @dev Price a stop-side trigger is compared with. A coarse scalar reads up to one whole unit under the
-    ///      real price (4.7 as 4) and would trigger early, so a composed pair uses its quote for one whole
-    ///      tokenIn, rounded up. Other sources and an unreadable quote keep the scalar.
-    function _stopReference(Order calldata order, uint256 currentPrice) internal view returns (uint256) {
-        if (currentPrice >= COARSE_PRICE_BELOW) return currentPrice;
-        uint8 decIn = uint8(_decimalsCommitted(order.tokenIn));
-        (uint256 roundedUp, bool available) =
-            OracleLib.composedQuote(priceVerifier, order.tokenIn, order.tokenOut, 10 ** uint256(decIn), decIn, true);
-        return available ? roundedUp : currentPrice;
     }
 
     function _orderPairDecimals(Order calldata order) internal returns (uint8 decIn, uint8 decOut) {
@@ -570,16 +497,16 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         return baseAmount;
     }
 
-    function _orderReferralPpm(Order calldata order) internal pure returns (uint32) {
-        return order.referrer == address(0) ? 0 : order.referralFeePpm;
+    function _orderIntegratorPpm(Order calldata order) internal pure returns (uint32) {
+        return order.integrator == address(0) ? 0 : order.integratorFeePpm;
     }
 
     function _feeAdjustedAmount(Order calldata order, uint256 makingAmount) internal view returns (uint256 amountToSwap) {
         if (!order.makerTraits.takeFeesInTokenIn()) return makingAmount;
         // must mirror _distributeFees exactly or residue strands in the router
-        (uint256 kf, uint256 rf, uint256 pf) =
-            _feeComponents(makingAmount, _currentKeeperFeePpm, _orderReferralPpm(order));
-        unchecked { amountToSwap = makingAmount - kf - rf - pf; }
+        (uint256 kf, uint256 inf, uint256 pf) =
+            _feeComponents(makingAmount, _currentKeeperFeePpm, _orderIntegratorPpm(order));
+        unchecked { amountToSwap = makingAmount - kf - inf - pf; }
     }
 
     function _executeSwapRoutes(
@@ -615,67 +542,81 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
     }
 
     function _finalizeFill(Order calldata order, bytes32 orderHash, address maker, uint256 makingAmount, uint256 amountOut, uint256 oraclePrice, uint256 swapAmt) internal {
-        uint256 afterFees = _distributeFees(order, makingAmount, amountOut);
+        uint256 afterFees = _distributeFees(order, orderHash, makingAmount, amountOut);
         (uint256 adjustedAmountOut, uint256 surplusCaptured) = _captureSurplus(order, makingAmount, swapAmt, afterFees, orderHash, oraclePrice);
         _sendToUser(order, adjustedAmountOut);
         _tryPostHook(order.makerTraits.hasPostHook(), orderHash, maker, order.tokenIn, order.tokenOut, makingAmount, amountOut, adjustedAmountOut, surplusCaptured);
     }
 
-    function _feeComponents(uint256 amount, uint32 kFeePpm, uint32 rPpm)
+    /// @dev A rate is what the trader pays: the charge is kFeePpm of amount plus iPpm of amount, each floored on
+    ///      its own. protocolFeePpm of each leg is the protocol's and the rest the leg's recipient's, so the three
+    ///      amounts returned sum to exactly the charge. setProtocolFee holds the share at or under 100%.
+    function _feeComponents(uint256 amount, uint32 kFeePpm, uint32 iPpm)
         internal
         view
-        returns (uint256 keeperFee, uint256 referralFee, uint256 protocolFee)
+        returns (uint256 keeperFee, uint256 integratorFee, uint256 protocolFee)
     {
         unchecked {
+            uint256 share = protocolFeePpm;
             keeperFee = (amount * kFeePpm) / PPM_DENOMINATOR;
-            referralFee = (amount * rPpm) / PPM_DENOMINATOR;
-            protocolFee = ((keeperFee + referralFee) * protocolFeePpm) / PPM_DENOMINATOR;
+            integratorFee = (amount * iPpm) / PPM_DENOMINATOR;
+            uint256 keeperCut = (keeperFee * share) / PPM_DENOMINATOR;
+            uint256 integratorCut = (integratorFee * share) / PPM_DENOMINATOR;
+            keeperFee -= keeperCut;
+            integratorFee -= integratorCut;
+            protocolFee = keeperCut + integratorCut;
         }
     }
 
-    function _directSwapFees(uint256 amount, uint32 rPpm, uint32 aPpm)
+    /// @dev The same split for a swap, whose second leg is the aggregation fee.
+    function _directSwapFees(uint256 amount, uint32 iPpm, uint32 aPpm)
         internal
         view
-        returns (uint256 referralFee, uint256 protocolFee, uint256 aggregationFee)
+        returns (uint256 integratorFee, uint256 protocolFee, uint256 aggregationFee)
     {
-        unchecked {
-            referralFee = (amount * rPpm) / PPM_DENOMINATOR;
-            aggregationFee = (amount * aPpm) / PPM_DENOMINATOR;
-            protocolFee = (aggregationFee * protocolFeePpm) / PPM_DENOMINATOR;
-        }
+        (aggregationFee, integratorFee, protocolFee) = _feeComponents(amount, aPpm, iPpm);
     }
 
-    /// @dev Only legs paid to aggregationFeeCollector count: the aggregation leg, and the referral
+    /// @dev Which token a swap's fee is charged in is the protocol's choice, not the caller's: the token of the
+    ///      pair that comes first in the fee-token order, and tokenOut when neither is listed.
+    function _checkFeeSide(address tokenIn, address tokenOut, bool takeFeesInTokenIn) internal view {
+        uint256 rankIn = _feeTokenRank[tokenIn];
+        uint256 rankOut = _feeTokenRank[tokenOut];
+        if (takeFeesInTokenIn != (rankIn != 0 && (rankOut == 0 || rankIn < rankOut))) revert WrongFeeSide();
+    }
+
+    /// @dev Only legs paid to aggregationFeeCollector count: the aggregation leg, and the integrator
     /// leg when its recipient is that same address. The collector itself is exempt (FeeVault conversions).
-    function _checkSwapFeeFloor(address referrer, uint32 rPpm, uint32 aPpm) internal view {
+    function _checkSwapFeeFloor(address integrator, uint32 iPpm, uint32 aPpm) internal view {
         uint256 floorPpm = minSwapFeePpm;
         if (floorPpm == 0) return;
         address collector = aggregationFeeCollector;
         if (collector == address(0)) revert SwapFeeTooLow();
         if (msg.sender == collector) return;
         uint256 paidPpm = aPpm;
-        if (referrer == collector) paidPpm += rPpm;
+        if (integrator == collector) paidPpm += iPpm;
         if (paidPpm < floorPpm) revert SwapFeeTooLow();
     }
 
-    function _distributeFees(Order calldata order, uint256 makingAmount, uint256 amountOut) internal returns (uint256 afterFees) {
+    function _distributeFees(Order calldata order, bytes32 orderHash, uint256 makingAmount, uint256 amountOut) internal returns (uint256 afterFees) {
         bool feesInTokenIn = order.makerTraits.takeFeesInTokenIn();
         uint256 amount = feesInTokenIn ? makingAmount : amountOut;
 
-        (uint256 keeperFee, uint256 referralFee, uint256 protocolFee) =
-            _feeComponents(amount, _currentKeeperFeePpm, _orderReferralPpm(order));
+        (uint256 keeperFee, uint256 integratorFee, uint256 protocolFee) =
+            _feeComponents(amount, _currentKeeperFeePpm, _orderIntegratorPpm(order));
 
         address feeToken = feesInTokenIn ? order.tokenIn : order.tokenOut;
 
         address keeperAddr = _currentKeeperRecipient != address(0) ? _currentKeeperRecipient : msg.sender;
         if (protocolFee > 0) feeToken.safeTransfer(feeCollector, protocolFee);
         if (keeperFee > 0) feeToken.safeTransfer(keeperAddr, keeperFee);
-        if (referralFee > 0 && order.referrer != address(0)) feeToken.safeTransfer(order.referrer, referralFee);
+        if (integratorFee > 0 && order.integrator != address(0)) feeToken.safeTransfer(order.integrator, integratorFee);
+        emit OrderFeesPaid(orderHash, order.integrator, feeToken, integratorFee, keeperFee, protocolFee, order.integratorData);
 
         if (feesInTokenIn) {
             afterFees = amountOut;
         } else {
-            unchecked { afterFees = amountOut - protocolFee - keeperFee - referralFee; }
+            unchecked { afterFees = amountOut - protocolFee - keeperFee - integratorFee; }
         }
     }
 
@@ -702,18 +643,14 @@ abstract contract EpsilonRouterBase is EIP712, ReentrancyGuard, Ownable {
         if ((!order.makerTraits.surplusEnabled() && !globalSurplusEnabled) || oraclePrice == 0) {
             return (amountOut, 0);
         }
-        // skip, never revert: capture is optional and bad decimals would fake surplus
-        if (_decimalsPlus1[order.tokenIn] == 0) {
+        // skip, never revert: capture is optional, and bad decimals or a truncated price would fake surplus
+        uint256 decIn = _decimalsPlus1[order.tokenIn];
+        uint256 decOut = _decimalsPlus1[order.tokenOut];
+        if (decIn == 0 || decOut == 0 || oraclePrice < SURPLUS_PRICE_MIN) {
             return (amountOut, 0);
         }
-        uint256 expectedOut = (amountToSwap * oraclePrice) / (10 ** _decimalsCommitted(order.tokenIn));
-        if (oraclePrice < SURPLUS_SCALAR_MIN) {
-            bool available;
-            (expectedOut, available) = OracleLib.composedQuote(
-                priceVerifier, order.tokenIn, order.tokenOut, amountToSwap, uint8(_decimalsCommitted(order.tokenIn)), true
-            );
-            if (!available) return (amountOut, 0);
-        }
+        uint256 expectedOut;
+        unchecked { expectedOut = PriceLib.toAmount(amountToSwap, oraclePrice, decIn - 1, decOut - 1, false); }
         if (order.triggerAmountOut != 0 && order.amountIn != 0) {
             uint256 floorOut = FullMath.mulDivRoundingUp(makingAmount, order.triggerAmountOut, order.amountIn);
             if (floorOut > expectedOut) expectedOut = floorOut;

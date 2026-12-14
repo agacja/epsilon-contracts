@@ -5,6 +5,7 @@ import {Ownable} from "solady/auth/Ownable.sol";
 import {EnumerableSetLib} from "solady/utils/EnumerableSetLib.sol";
 import {TickMath} from "v3-core/libraries/TickMath.sol";
 import {FullMath} from "v3-core/libraries/FullMath.sol";
+import {PriceLib} from "./libraries/PriceLib.sol";
 import {IERC20Metadata} from "openzeppelin-contracts/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 
 interface IUniswapV3Pool {
@@ -342,20 +343,10 @@ contract EpsilonTWAPOracleV2 is Ownable {
         internal view
         returns (uint256 price)
     {
-        (address token0, ) = tokenIn < tokenOut ? (tokenIn, tokenOut) : (tokenOut, tokenIn);
-        uint256 unitIn = 10 ** IERC20Metadata(tokenIn).decimals();
-
-        if (uint256(sqrtPriceX96) >= (1 << 128)) {
-            uint256 priceX128 = FullMath.mulDiv(uint256(sqrtPriceX96), uint256(sqrtPriceX96), 1 << 64);
-            price = tokenIn == token0
-                ? FullMath.mulDiv(priceX128, unitIn, 1 << 128)
-                : FullMath.mulDiv(1 << 128, unitIn, priceX128);
-        } else {
-            uint256 priceX192 = uint256(sqrtPriceX96) * uint256(sqrtPriceX96);
-            price = tokenIn == token0
-                ? FullMath.mulDiv(priceX192, unitIn, uint256(1) << 192)
-                : FullMath.mulDiv(uint256(1) << 192, unitIn, priceX192);
-        }
+        // the pool's ratio is in base units: both tokens' decimals turn it into the 18-decimal price
+        price = PriceLib.fromSqrtPriceX96(
+            sqrtPriceX96, tokenIn < tokenOut, IERC20Metadata(tokenIn).decimals(), IERC20Metadata(tokenOut).decimals()
+        );
         if (price == 0) revert InvalidPrice();
     }
 
@@ -398,8 +389,9 @@ contract EpsilonTWAPOracleV2 is Ownable {
 
         if (maxSlippagePpm > PPM_DENOMINATOR) maxSlippagePpm = PPM_DENOMINATOR;
         uint256 twapPrice = _priceFromSqrtX96(sqrtPriceX96TWAP, tokenIn, tokenOut);
-        uint256 unitIn = 10 ** IERC20Metadata(tokenIn).decimals();
-        uint256 expectedOut = FullMath.mulDiv(amountIn, twapPrice, unitIn);
+        uint256 expectedOut = PriceLib.toAmount(
+            amountIn, twapPrice, IERC20Metadata(tokenIn).decimals(), IERC20Metadata(tokenOut).decimals(), false
+        );
         uint256 minAcceptable = FullMath.mulDiv(expectedOut, PPM_DENOMINATOR - maxSlippagePpm, PPM_DENOMINATOR);
 
         if (amountOut < minAcceptable) revert TWAPDeviationTooHigh();

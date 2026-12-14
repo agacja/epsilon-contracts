@@ -8,7 +8,7 @@ import {RemainingInvalidatorLib, RemainingInvalidator} from "./libraries/Remaini
 import {InvalidationLib} from "./libraries/InvalidationLib.sol";
 import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
 import {OracleLib} from "./libraries/OracleLib.sol";
-import {FullMath} from "v3-core/libraries/FullMath.sol";
+import {PriceLib} from "./libraries/PriceLib.sol";
 import {EpsilonRouterExecution} from "./EpsilonRouterExecution.sol";
 
 contract EpsilonRouter is EpsilonRouterBase {
@@ -104,7 +104,7 @@ contract EpsilonRouter is EpsilonRouterBase {
         uint32 keeperFeePpm
     ) external nonReentrant whenNotPaused returns (uint256 amountOut) {
         if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
-        if (order.referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
+        if (order.integratorFeePpm > maxIntegratorFeePpm) revert IntegratorFeeTooHigh();
         _currentKeeperFeePpm = keeperFeePpm;
         _currentKeeperRecipient = address(0); // reset before the msg.sender-fallback read (multi-leg txs)
         bytes32 orderHash = hashOrder(order);
@@ -119,7 +119,7 @@ contract EpsilonRouter is EpsilonRouterBase {
         if (order.makerTraits.isExpired()) revert OrderExpired();
         _checkExecutionSize(order.tokenIn, order.amountIn);
 
-        uint256 currentPrice = _oraclePrice(order);
+        uint256 currentPrice = _executionPrice(order, orderHash);
         if (currentPrice > 0) {
             if (!_isOrderReady(order, currentPrice)) revert OrderNotReady();
         }
@@ -148,7 +148,7 @@ contract EpsilonRouter is EpsilonRouterBase {
 
     function executeTrailingStop(Order calldata order, bytes calldata signature, TrailingExecutionParams calldata params, uint32 keeperFeePpm) external nonReentrant whenNotPaused returns (uint256 amountOut) {
         if (keeperFeePpm > maxKeeperFeePpm) revert FeeTooHigh();
-        if (order.referralFeePpm > maxReferralFeePpm) revert ReferralFeeTooHigh();
+        if (order.integratorFeePpm > maxIntegratorFeePpm) revert IntegratorFeeTooHigh();
         _currentKeeperFeePpm = keeperFeePpm;
         _currentKeeperRecipient = address(0);
         bytes32 orderHash = hashOrder(order);
@@ -175,7 +175,7 @@ contract EpsilonRouter is EpsilonRouterBase {
 
         if (order.makerTraits.isExpired()) revert OrderExpired();
 
-        uint256 currentPrice = _oraclePrice(order);
+        uint256 currentPrice = _executionPrice(order, orderHash);
 
         uint128 highWaterMark = uint128(slot1);
         uint32 storedTrailPpm;
@@ -187,7 +187,7 @@ contract EpsilonRouter is EpsilonRouterBase {
         }
             uint256 trailBand = (triggerPrice * triggerTolerancePpm) / PPM_DENOMINATOR;
         if (currentPrice > 0) {
-            if (_stopReference(order, currentPrice) > triggerPrice + trailBand) revert OrderNotReady();
+            if (currentPrice > triggerPrice + trailBand) revert OrderNotReady();
         }
 
         uint256 makingAmount = order.amountIn;
@@ -202,7 +202,7 @@ contract EpsilonRouter is EpsilonRouterBase {
 
         _enforceQuoteBoundedTrigger(order, currentPrice, makingAmount, amountOut, _effectiveSlippage(order));
         if (currentPrice == 0) {
-            uint256 expectedOut = (validationInput * triggerPrice) / (10 ** _decimalsCommitted(order.tokenIn));
+            uint256 expectedOut = PriceLib.toAmount(validationInput, triggerPrice, decIn, decOut, false);
             uint256 minOutput = (expectedOut * (PPM_DENOMINATOR - _effectiveSlippage(order))) / PPM_DENOMINATOR;
             if (amountOut < minOutput) revert InsufficientOutput();
         }
@@ -245,7 +245,8 @@ contract EpsilonRouter is EpsilonRouterBase {
         uint32 tp; bool init; uint128 hwm;
         unchecked { tp = uint32((data.slot1 >> TRAIL_PPM_OFFSET) & TRAIL_PPM_MASK); init = (data.slot1 & (uint256(1) << TRAIL_INITIALIZED_BIT)) != 0; hwm = uint128(data.slot1); }
         if (tp == 0) revert NotTrailingStop();
-        uint256 currentPrice = _oraclePrice(order);
+        // a trusted keeper's attestation stands in for the oracle on a trust-keeper order; without one the oracle is read
+        uint256 currentPrice = attestedPrice == 0 ? _oraclePrice(order) : _executionPrice(order, orderHash);
         if (currentPrice == 0) {
             if (msg.sender != keeper && !trustedKeepers[msg.sender] && msg.sender != order.maker) revert Unauthorized();
             currentPrice = attestedPrice;
@@ -270,49 +271,16 @@ contract EpsilonRouter is EpsilonRouterBase {
         uint256 expectedAmountOut,
         uint256 minAmountOut,
         bool unwrapOut,
-        address referrer,
-        uint32 referralFeePpm,
+        address integrator,
+        uint32 integratorFeePpm,
         uint32 aggregationFeePpm,
         bool takeFeesInTokenIn,
         SwapRoutes calldata routes,
         IPermit2.PermitTransferFrom calldata permit,
-        bytes calldata signature
+        bytes calldata signature,
+        bytes calldata integratorData
     ) external payable returns (uint256 amountOut) {
         _delegateExecution();
-    }
-
-    function matcherPullLeg(
-        Order calldata order,
-        bytes calldata signature,
-        uint256 fillAmount,
-        address recipient,
-        address keeperRecipient,
-        uint32 keeperFeePpm
-    ) external returns (uint256 netToRecipient, uint256 oraclePrice) {
-        _delegateExecution();
-    }
-
-    function matcherExecuteHybridLeg(
-        Order calldata order,
-        bytes calldata signature,
-        uint256 ringAmount,
-        uint256 overflowAmount,
-        address recipient,
-        address keeperRecipient,
-        SwapRoutes calldata overflowRoutes,
-        uint32 keeperFeePpm
-    ) external returns (uint256 ringNet, uint256 overflowOut, uint256 oraclePrice) {
-        _delegateExecution();
-    }
-
-    /// @notice Least a matcher must pay the maker's receiver for a fill of `fillAmount`: the signed floor pro rata,
-    /// less the maker's slippage. The arithmetic of `_enforceQuoteBoundedTrigger`, applied to the net amount.
-    function matcherFloorOut(Order calldata order, uint256 fillAmount) external view returns (uint256 required) {
-        if (order.triggerAmountOut == 0) revert FloorRequired();
-        uint256 slippage = _effectiveSlippage(order);
-        if (slippage > MAX_EFFECTIVE_SLIPPAGE_PPM) slippage = MAX_EFFECTIVE_SLIPPAGE_PPM;
-        uint256 perSlice = FullMath.mulDivRoundingUp(fillAmount, order.triggerAmountOut, order.amountIn);
-        required = FullMath.mulDivRoundingUp(perSlice, PPM_DENOMINATOR - slippage, PPM_DENOMINATOR);
     }
 
     function cancelOrder(MakerTraits makerTraits, bytes32 orderHash) public {
@@ -441,8 +409,6 @@ contract EpsilonRouter is EpsilonRouterBase {
         _emitConfig(keeper, status ? 1 : 0);
     }
 
-    function setAuthorizedMatcher(address matcher, bool allowed) external onlyOwnerOrManager { authorizedMatchers[matcher] = allowed; emit MatcherAuthorized(matcher, allowed); }
-
     function setProtocolFee(uint32 feePpm, address collector) external onlyOwnerOrManager {
         if (feePpm > PPM_DENOMINATOR) revert FeeTooHigh();
         protocolFeePpm = feePpm;
@@ -456,11 +422,29 @@ contract EpsilonRouter is EpsilonRouterBase {
         _emitConfig(address(0), maxPpm);
     }
 
-    function setMaxReferralFee(uint32 feePpm) external onlyOwnerOrManager {
+    function setMaxIntegratorFee(uint32 feePpm) external onlyOwnerOrManager {
         if (feePpm > 100_000) revert FeeTooHigh();
-        maxReferralFeePpm = feePpm;
+        maxIntegratorFeePpm = feePpm;
         _emitConfig(address(0), feePpm);
     }
+
+    /// @dev Replaces the fee-token order. swap() charges its fee in the token of the pair that comes first in it,
+    ///      a listed token before an unlisted one, and in tokenOut when neither is listed. No zero address, no
+    ///      repeats. Orders are not held to it: an order's fee side is signed by its maker.
+    function setFeeTokenOrder(address[] calldata tokens) external onlyOwnerOrManager {
+        uint256 n = _feeTokenOrder.length;
+        for (uint256 i; i < n; ++i) delete _feeTokenRank[_feeTokenOrder[i]];
+        n = tokens.length;
+        for (uint256 i; i < n; ++i) {
+            address token = tokens[i];
+            if (token == address(0) || _feeTokenRank[token] != 0) revert InvalidParams();
+            unchecked { _feeTokenRank[token] = i + 1; }
+        }
+        _feeTokenOrder = tokens;
+        _emitConfig(address(0), n);
+    }
+
+    function feeTokenOrder() external view returns (address[] memory) { return _feeTokenOrder; }
 
     function setAggregationFeeCollector(address collector) external onlyOwnerOrManager { aggregationFeeCollector = collector; emit AggregationFeeCollectorSet(collector); }
 
@@ -487,12 +471,6 @@ contract EpsilonRouter is EpsilonRouterBase {
     }
 
     function setGlobalSurplusEnabled(bool _enabled) external onlyOwnerOrManager { globalSurplusEnabled = _enabled; emit GlobalSurplusToggled(_enabled); }
-
-    function setMatchingFee(uint32 _matchingFeePpm) external onlyOwnerOrManager {
-        if (_matchingFeePpm > PPM_DENOMINATOR) revert FeeTooHigh();
-        matchingFeePpm = _matchingFeePpm;
-        _emitConfig(address(0), _matchingFeePpm);
-    }
 
     function emergencyWithdraw(address token, address to, uint256 amount) external onlyOwnerOrManager { if (to == address(0)) revert ZeroAddress(); token.safeTransfer(to, amount); emit EmergencyWithdrawal(token, to, amount); }
 
