@@ -213,22 +213,29 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         if (amount > uint256(type(int256).max)) revert AmountTooLarge();
         bool zeroForOne = tokenIn < tokenOut;
 
+        uint256 limit = zeroForOne ? MIN_SQRT_RATIO + 1 : MAX_SQRT_RATIO - 1;
+        bytes4 selector = IEpsilonConcentratedPool.swap.selector;
+        uint256 uncollected;
         assembly ("memory-safe") {
             tstore(POOL_SLOT, pool)
             tstore(TOKEN_SLOT, tokenIn)
             tstore(OWED_SLOT, amount)
             tstore(PAYER_SLOT, payer)
-        }
-        IEpsilonConcentratedPool(pool).swap(
-            to, zeroForOne, int256(amount), zeroForOne ? MIN_SQRT_RATIO + 1 : MAX_SQRT_RATIO - 1, ""
-        );
-        uint256 uncollected;
-        assembly ("memory-safe") {
+            let m := mload(0x40)
+            mstore(m, selector)
+            mstore(add(m, 0x04), to)
+            mstore(add(m, 0x24), zeroForOne)
+            mstore(add(m, 0x44), amount)
+            mstore(add(m, 0x64), limit)
+            mstore(add(m, 0x84), 0xa0)
+            mstore(add(m, 0xa4), 0)
+            if iszero(call(gas(), pool, 0, m, 0xc4, 0x00, 0x00)) {
+                returndatacopy(m, 0, returndatasize())
+                revert(m, returndatasize())
+            }
+            if lt(returndatasize(), 0x40) { revert(0x00, 0x00) }
             uncollected := tload(OWED_SLOT)
             tstore(POOL_SLOT, 0)
-            tstore(TOKEN_SLOT, 0)
-            tstore(OWED_SLOT, 0)
-            tstore(PAYER_SLOT, 0)
         }
         if (uncollected != 0) revert PartialSwap();
     }
@@ -282,19 +289,44 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         if (amount == 0) revert ZeroAmountIn();
         if (amount > uint256(uint128(type(int128).max))) revert AmountTooLarge();
         address manager = run[0].pool;
-        bytes memory request = hookData.length == 0
-            ? abi.encode(tokenIn, amount, payer, to, run)
-            : abi.encode(tokenIn, amount, payer, to, run, hookData, first);
-        bytes32 digest = keccak256(request);
-        assembly ("memory-safe") {
-            tstore(MANAGER_SLOT, manager)
-            tstore(REQUEST_SLOT, digest)
+        if (hookData.length != 0) {
+            bytes memory request = abi.encode(tokenIn, amount, payer, to, run, hookData, first);
+            bytes32 digest = keccak256(request);
+            assembly ("memory-safe") {
+                tstore(MANAGER_SLOT, manager)
+                tstore(REQUEST_SLOT, digest)
+            }
+            IEpsilonV4Manager(manager).unlock(request);
+        } else {
+            bytes4 selector = IEpsilonV4Manager.unlock.selector;
+            assembly ("memory-safe") {
+                let m := mload(0x40)
+                let body := mul(run.length, 0xe0)
+                let size := add(0xc0, body)
+                mstore(m, selector)
+                mstore(add(m, 0x04), 0x20)
+                mstore(add(m, 0x24), size)
+                mstore(add(m, 0x44), tokenIn)
+                mstore(add(m, 0x64), amount)
+                mstore(add(m, 0x84), payer)
+                mstore(add(m, 0xa4), to)
+                mstore(add(m, 0xc4), 0xa0)
+                mstore(add(m, 0xe4), run.length)
+                calldatacopy(add(m, 0x104), run.offset, body)
+                tstore(MANAGER_SLOT, manager)
+                tstore(REQUEST_SLOT, keccak256(add(m, 0x44), size))
+                if iszero(call(gas(), manager, 0, m, add(0x44, size), 0x00, 0x00)) {
+                    returndatacopy(m, 0, returndatasize())
+                    revert(m, returndatasize())
+                }
+            }
         }
-        IEpsilonV4Manager(manager).unlock(request);
+        bytes32 unanswered;
         assembly ("memory-safe") {
+            unanswered := tload(REQUEST_SLOT)
             tstore(MANAGER_SLOT, 0)
-            tstore(REQUEST_SLOT, 0)
         }
+        if (unanswered != bytes32(0)) revert UnexpectedCallback();
     }
 
     function unlockCallback(bytes calldata request) external returns (bytes memory) {
@@ -308,11 +340,21 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         assembly ("memory-safe") {
             tstore(REQUEST_SLOT, 0)
         }
-        (address tokenIn, uint256 amount, address payer, address to, Hop[] memory run) =
-            abi.decode(request, (address, uint256, address, address, Hop[]));
+        address tokenIn;
+        uint256 amount;
+        address payer;
+        address to;
+        Hop[] calldata run;
         bytes[] calldata hookData;
         uint256 first;
         assembly ("memory-safe") {
+            tokenIn := calldataload(request.offset)
+            amount := calldataload(add(request.offset, 0x20))
+            payer := calldataload(add(request.offset, 0x40))
+            to := calldataload(add(request.offset, 0x60))
+            let r := add(request.offset, calldataload(add(request.offset, 0x80)))
+            run.offset := add(r, 0x20)
+            run.length := calldataload(r)
             hookData.offset := 0
             hookData.length := 0
             if iszero(eq(calldataload(add(request.offset, 0x80)), PLAIN_RUN_OFFSET)) {
@@ -328,19 +370,19 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
         uint256 flowing = amount;
         uint256 count = run.length;
         for (uint256 k; k < count; ++k) {
-            Hop memory hop = run[k];
+            Hop calldata hop = run[k];
             address next = (hop.native & NATIVE_OUT) != 0 ? address(0) : hop.tokenOut;
             if (next == currency) revert SameToken();
             bool zeroForOne = currency < next;
-            IEpsilonV4Manager.PoolKey memory key = IEpsilonV4Manager.PoolKey(
-                zeroForOne ? currency : next, zeroForOne ? next : currency, hop.fee, hop.tickSpacing, hop.hooks
+            bytes calldata data;
+            assembly ("memory-safe") {
+                data.offset := 0
+                data.length := 0
+            }
+            if (hookData.length != 0) data = hookData[first + k];
+            int256 delta = _managerSwap(
+                manager, zeroForOne ? currency : next, zeroForOne ? next : currency, hop, zeroForOne, flowing, data
             );
-            IEpsilonV4Manager.SwapParams memory params = IEpsilonV4Manager.SwapParams(
-                zeroForOne, -int256(flowing), zeroForOne ? MIN_SQRT_RATIO + 1 : MAX_SQRT_RATIO - 1
-            );
-            int256 delta = hookData.length == 0
-                ? IEpsilonV4Manager(manager).swap(key, params, "")
-                : IEpsilonV4Manager(manager).swap(key, params, hookData[first + k]);
             (int256 spent, int256 got) =
                 zeroForOne ? (delta >> 128, int256(int128(delta))) : (int256(int128(delta)), delta >> 128);
             if (spent != -int256(flowing)) revert PartialSwap();
@@ -372,6 +414,43 @@ contract EpsilonPoolExecutor is ReentrancyGuardTransient {
             IEpsilonV4Manager(manager).take(currency, to, flowing);
         }
         return "";
+    }
+
+    function _managerSwap(
+        address manager,
+        address currency0,
+        address currency1,
+        Hop calldata hop,
+        bool zeroForOne,
+        uint256 flowing,
+        bytes calldata data
+    ) private returns (int256 delta) {
+        uint256 fee = hop.fee;
+        int256 tickSpacing = hop.tickSpacing;
+        address hooks = hop.hooks;
+        uint256 limit = zeroForOne ? MIN_SQRT_RATIO + 1 : MAX_SQRT_RATIO - 1;
+        bytes4 selector = IEpsilonV4Manager.swap.selector;
+        assembly ("memory-safe") {
+            let m := mload(0x40)
+            mstore(m, selector)
+            mstore(add(m, 0x04), currency0)
+            mstore(add(m, 0x24), currency1)
+            mstore(add(m, 0x44), fee)
+            mstore(add(m, 0x64), tickSpacing)
+            mstore(add(m, 0x84), hooks)
+            mstore(add(m, 0xa4), zeroForOne)
+            mstore(add(m, 0xc4), sub(0, flowing))
+            mstore(add(m, 0xe4), limit)
+            mstore(add(m, 0x104), 0x120)
+            mstore(add(m, 0x124), data.length)
+            calldatacopy(add(m, 0x144), data.offset, data.length)
+            if iszero(call(gas(), manager, 0, m, add(0x144, data.length), 0x00, 0x20)) {
+                returndatacopy(m, 0, returndatasize())
+                revert(m, returndatasize())
+            }
+            if lt(returndatasize(), 0x20) { revert(0, 0) }
+            delta := mload(0x00)
+        }
     }
 
     receive() external payable {
